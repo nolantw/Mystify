@@ -37,7 +37,7 @@ jobs:
         run: |
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
-          runuser -u builder -- env CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=thin makepkg --noconfirm
+          runuser -u builder -- env CARGO_BUILD_JOBS=2 makepkg --noconfirm
       - name: Verify package
         run: |
           shopt -s nullglob
