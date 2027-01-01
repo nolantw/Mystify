@@ -12,7 +12,7 @@ depends=('glibc' 'gcc-libs' 'alsa-lib' 'libpulse' 'openssl' 'dbus'
          'hicolor-icon-theme')
 makedepends=('git' 'rust' 'pkgconf')
 optdepends=('xdg-utils: opening URLs in your default browser')
-options=('!debug' '!strip')
+options=('!debug' '!strip' '!lto')
 
 prepare() {
   cd "$startdir"
