@@ -3,7 +3,7 @@ name: Build Arch Linux package
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [arch-build]
 
 permissions:
   contents: read
