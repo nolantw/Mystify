@@ -25,7 +25,7 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            base-devel git rust pkgconf alsa-lib libpulse openssl dbus \
+            base-devel gcc-libs git rust pkgconf alsa-lib libpulse openssl dbus \
             libxkbcommon libxkbcommon-x11 wayland libx11 libxcb \
             vulkan-icd-loader vulkan-intel fontconfig ca-certificates \
             hicolor-icon-theme desktop-file-utils
