@@ -29,7 +29,7 @@ pkgver() {
 build() {
   cd "$srcdir/mystify-source"
   export CARGO_TARGET_DIR="$srcdir/target"
-  export CARGO_PROFILE_RELEASE_LTO=false
+  export CARGO_PROFILE_RELEASE_LTO=thin
   export MYSTIFY_COMMIT="$(git -C "$startdir" rev-parse HEAD)"
   cargo build --frozen --release -p mystify
 }
