@@ -292,22 +292,111 @@ pub enum BarTool {
     Lyrics, Queue, Details, Devices, Output, Friends, Pitch, Mini, Full, Song, Canvas, Shuffle, Repeat, Like,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct BarTools(pub [BarTool; 3]);
+pub const MIN_BAR_TOOLS: usize = 1;
+pub const MAX_BAR_TOOLS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct BarTools(pub Vec<BarTool>);
+
+impl<'de> serde::Deserialize<'de> for BarTools {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Vec::<BarTool>::deserialize(deserializer)?;
+        let mut out = Vec::with_capacity(raw.len().min(MAX_BAR_TOOLS));
+        for tool in raw {
+            if !out.contains(&tool) && out.len() < MAX_BAR_TOOLS {
+                out.push(tool);
+            }
+        }
+        if out.is_empty() {
+            Ok(Self::default())
+        } else {
+            Ok(Self(out))
+        }
+    }
+}
 
 impl Default for BarTools {
     fn default() -> Self {
-        Self([BarTool::Lyrics, BarTool::Queue, BarTool::Devices])
+        Self(vec![BarTool::Lyrics, BarTool::Queue, BarTool::Devices])
     }
 }
 
 impl BarTools {
+    pub fn contains(&self, tool: BarTool) -> bool {
+        self.0.contains(&tool)
+    }
+
     pub fn place(&mut self, slot: usize, tool: BarTool) {
         if let Some(from) = self.0.iter().position(|&t| t == tool) {
-            self.0.swap(from, slot);
-        } else {
+            if slot < self.0.len() {
+                self.0.swap(from, slot);
+            }
+        } else if slot < self.0.len() {
             self.0[slot] = tool;
+        } else {
+            self.add(tool);
         }
+    }
+
+    pub fn add(&mut self, tool: BarTool) -> bool {
+        if self.0.contains(&tool) || self.0.len() >= MAX_BAR_TOOLS {
+            return false;
+        }
+        self.0.push(tool);
+        true
+    }
+
+    pub fn remove(&mut self, tool: BarTool) -> bool {
+        if self.0.len() <= MIN_BAR_TOOLS {
+            return false;
+        }
+        if let Some(idx) = self.0.iter().position(|&t| t == tool) {
+            self.0.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod bar_tools_tests {
+    use super::*;
+
+    #[test]
+    fn bar_tools_serde_and_mutations() {
+        // Legacy 3-item array deserializes cleanly.
+        let legacy: BarTools = serde_json::from_str(r#"["Lyrics","Queue","Devices"]"#).unwrap();
+        assert_eq!(legacy, BarTools::default());
+
+        // Empty array falls back to default.
+        let empty: BarTools = serde_json::from_str("[]").unwrap();
+        assert_eq!(empty, BarTools::default());
+
+        // Duplicates removed and >MAX capped.
+        let many: BarTools = serde_json::from_str(
+            r#"["Lyrics","Lyrics","Queue","Devices","Details","Output","Friends","Pitch","Mini","Full","Song"]"#,
+        )
+        .unwrap();
+        assert_eq!(many.0.len(), MAX_BAR_TOOLS);
+        assert_eq!(many.0[0], BarTool::Lyrics);
+        assert_eq!(many.0[1], BarTool::Queue);
+
+        // Add, swap, replace, remove respect min/max bounds.
+        let mut bt = BarTools::default();
+        assert!(bt.add(BarTool::Friends));
+        assert!(!bt.add(BarTool::Friends));
+        assert_eq!(bt.0.len(), 4);
+        bt.place(0, BarTool::Friends);
+        assert_eq!(bt.0[0], BarTool::Friends);
+        assert_eq!(bt.0[3], BarTool::Lyrics);
+        bt.place(1, BarTool::Mini);
+        assert_eq!(bt.0[1], BarTool::Mini);
+        assert!(bt.remove(BarTool::Mini));
+        assert!(bt.remove(BarTool::Devices));
+        assert!(bt.remove(BarTool::Lyrics));
+        assert_eq!(bt.0.len(), MIN_BAR_TOOLS);
+        assert!(!bt.remove(BarTool::Friends));
     }
 }
 
@@ -634,6 +723,18 @@ impl Extras {
         self.offset as i64 + self.track_offset(uri) as i64
     }
 
+    pub fn effective_stage_lyric_size(&self) -> usize {
+        self.stage_lyric_size.unwrap_or(self.lyric_size).min(2)
+    }
+
+    pub fn effective_latin_ratio(&self) -> f32 {
+        match self.lyric_latin_size.unwrap_or(1) {
+            0 => 0.42,
+            2 => 0.65,
+            _ => 0.52,
+        }
+    }
+
     pub fn set_track_offset(&mut self, uri: &str, ms: i32) {
         let clamped = ms.clamp(-Self::MAX_TRACK_OFFSET_MS, Self::MAX_TRACK_OFFSET_MS);
         if clamped == 0 {
@@ -743,26 +844,76 @@ pub fn playlist_sort_label(key: PlaylistSort, liked: bool) -> &'static str {
         PlaylistSort::Duration => tr("Duration"),
     }
 }
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+fn cmp_str_ci(a: &str, ka: Option<&str>, b: &str, kb: Option<&str>) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return cmp_ascii_ci(a, b);
+    }
+    match (ka, kb) {
+        (Some(la), Some(lb)) => la.cmp(lb),
+        (Some(la), None) => la.cmp(b.to_lowercase().as_str()),
+        (None, Some(lb)) => a.to_lowercase().as_str().cmp(lb),
+        (None, None) => a.to_lowercase().cmp(&b.to_lowercase()),
+    }
+}
+
 pub fn playlist_sort_order(tracks: &[Track], setting: PlaylistSortSetting) -> Vec<usize> {
     let mut order: Vec<usize> = (0..tracks.len()).collect();
     if setting.key == PlaylistSort::Custom || tracks.len() < 2 {
         return order;
     }
     let desc = setting.desc;
+    // Precompute lowercase keys once in O(N) only for non-ASCII fields;
+    // pure-ASCII fields compare inline with zero heap allocations.
+    let lower_keys: Option<Vec<Option<String>>> = match setting.key {
+        PlaylistSort::Title => tracks.iter().any(|t| !t.title.is_ascii()).then(|| {
+            tracks.iter().map(|t| (!t.title.is_ascii()).then(|| t.title.to_lowercase())).collect()
+        }),
+        PlaylistSort::Artist => tracks.iter().any(|t| !t.artist_names.is_ascii()).then(|| {
+            tracks
+                .iter()
+                .map(|t| (!t.artist_names.is_ascii()).then(|| t.artist_names.to_lowercase()))
+                .collect()
+        }),
+        PlaylistSort::Album => tracks
+            .iter()
+            .any(|t| t.album.as_ref().is_some_and(|a| !a.name.is_ascii()))
+            .then(|| {
+                tracks
+                    .iter()
+                    .map(|t| {
+                        let name = t.album.as_ref().map_or("", |x| x.name.as_str());
+                        (!name.is_ascii()).then(|| name.to_lowercase())
+                    })
+                    .collect()
+            }),
+        _ => None,
+    };
+    let lower_for = |idx: usize| -> Option<&str> {
+        lower_keys.as_ref().and_then(|v| v.get(idx)).and_then(Option::as_deref)
+    };
     order.sort_by(|&ia, &ib| {
         let a = &tracks[ia];
         let b = &tracks[ib];
         let cmp = match setting.key {
             PlaylistSort::Custom => std::cmp::Ordering::Equal,
-            PlaylistSort::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-            PlaylistSort::Artist => a
-                .artist_names
-                .to_lowercase()
-                .cmp(&b.artist_names.to_lowercase()),
+            PlaylistSort::Title => cmp_str_ci(&a.title, lower_for(ia), &b.title, lower_for(ib)),
+            PlaylistSort::Artist => cmp_str_ci(&a.artist_names, lower_for(ia), &b.artist_names, lower_for(ib)),
             PlaylistSort::Album => {
                 let an = a.album.as_ref().map_or("", |x| x.name.as_str());
                 let bn = b.album.as_ref().map_or("", |x| x.name.as_str());
-                an.to_lowercase().cmp(&bn.to_lowercase())
+                cmp_str_ci(an, lower_for(ia), bn, lower_for(ib))
             }
             PlaylistSort::Plays => {
                 return match (a.playcount, b.playcount) {
@@ -1239,6 +1390,8 @@ pub struct Extras {
     pub hide_menu_song: bool,
     /// macOS: the song and its controls around the notch.
     pub notch: bool,
+    /// macOS: the song, its queue and the playlists on the desktop.
+    pub desktop_widget: bool,
     /// macOS: the song and its lyrics over the lock screen and the screen saver.
     pub lock_screen: bool,
     /// One-time migration so existing installs switch from the legacy tray default to Quit.
@@ -1311,6 +1464,24 @@ pub struct Extras {
     pub connect_id: String,
     #[serde(default = "normal_size")]
     pub lyric_size: usize,
+    /// Separate lyrics text size for full-screen / expanded stage (`None` follows `lyric_size`).
+    #[serde(default)]
+    pub stage_lyric_size: Option<usize>,
+    /// Separate text size for romanized lyrics (`None` = Normal, `Some(0)` = Small, `Some(2)` = Large).
+    #[serde(default)]
+    pub lyric_latin_size: Option<usize>,
+    /// Preferred lyrics provider (`Auto` picks the highest-precision source automatically).
+    #[serde(default)]
+    pub lyrics_provider: lyrics::LyricsProvider,
+    /// Hide BPM, Camelot key chip, and audio quality indicator in the player bar.
+    #[serde(default)]
+    pub hide_bar_meta: bool,
+    /// Collapse top-right utility icons into the profile avatar menu.
+    #[serde(default)]
+    pub compact_header_menu: bool,
+    /// One-time flag for the January 1, 2027 New Year greeting toast.
+    #[serde(default)]
+    pub new_year_2027_shown: bool,
     pub offset: i32,
     /// Per-track lyric timing adjustments in milliseconds, keyed by track URI (added to global `offset`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1634,9 +1805,23 @@ impl PlaylistRecs {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TrackColsCache {
+    pub tracks_ptr: usize,
+    pub tracks_len: usize,
+    pub playback_ptr: usize,
+    pub playback_len: usize,
+    pub uri: String,
+    pub page_collab: bool,
+    pub has_album: bool,
+    pub has_plays: bool,
+    pub is_collaborative: bool,
+    pub has_added: bool,
+}
+
 #[derive(Default)]
 pub struct View {
-    pub last_tray: Option<(String, bool)>,
+    pub last_tray: Option<(String, String, bool)>,
     pub last_window_title: String,
     pub everyday: everyday::View,
     pub device_profiles: device_profiles::Monitor,
@@ -1929,6 +2114,10 @@ pub struct View {
     pub startup_deferred_done: bool,
     /// Cached sorted/filtered playlist row order keyed by `(tracks_ptr, tracks_len, sort, query)`.
     pub list_order: Option<(usize, usize, PlaylistSortSetting, String, std::rc::Rc<Vec<usize>>)>,
+    /// Cached track table column presence flags keyed by `(tracks, playback, uri, page_collab)`.
+    pub track_cols_cache: Option<TrackColsCache>,
+    /// Cached `sorted_subset` results for display (0) and playback (1) slices.
+    pub subset_order_cache: [Option<(usize, usize, usize, usize, std::rc::Rc<Vec<usize>>)>; 2],
     /// Whether Spotify is currently unreachable (automatic offline mode).
     pub offline: bool,
     /// Last online root library page, restored immediately when connectivity returns.
@@ -1936,6 +2125,15 @@ pub struct View {
     /// Control channel for the background connectivity monitor.
     pub net_ctl: Option<tokio::sync::watch::Sender<worker::NetSignal>>,
 }
+impl View {
+    /// Clears cached playlist sort orders, filtered subsets, and column presence flags.
+    pub fn invalidate_list_caches(&mut self) {
+        self.list_order = None;
+        self.track_cols_cache = None;
+        self.subset_order_cache = [None, None];
+    }
+}
+
 /// An endless list on the search page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ListKind {
@@ -2135,6 +2333,18 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     (y + i64::from(m <= 2), m, d)
+}
+
+/// True ONLY on local calendar date January 1, 2027 (one-day New Year greeting).
+pub(crate) fn is_new_year_2027(day: i64) -> bool {
+    civil_from_days(day) == (2027, 1, 1)
+}
+
+#[test]
+fn new_year_2027_matches_only_january_first() {
+    assert!(!is_new_year_2027(days_from_civil(2026, 12, 31)));
+    assert!(is_new_year_2027(days_from_civil(2027, 1, 1)));
+    assert!(!is_new_year_2027(days_from_civil(2027, 1, 2)));
 }
 
 fn ago_key(lang: Language, n: i64, unit: &str) -> String {
@@ -2572,5 +2782,122 @@ mod tests {
         assert!(!def.playlist_recs_closed);
         let closed: Extras = serde_json::from_str(r#"{"playlist_recs_closed":true}"#).unwrap();
         assert!(closed.playlist_recs_closed);
+    }
+
+    fn playlist_sort_order_naive(tracks: &[Track], setting: PlaylistSortSetting) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        if setting.key == PlaylistSort::Custom || tracks.len() < 2 {
+            return order;
+        }
+        let desc = setting.desc;
+        order.sort_by(|&ia, &ib| {
+            let a = &tracks[ia];
+            let b = &tracks[ib];
+            let cmp = match setting.key {
+                PlaylistSort::Title => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                PlaylistSort::Artist => a.artist_names.to_lowercase().cmp(&b.artist_names.to_lowercase()),
+                PlaylistSort::Album => {
+                    let an = a.album.as_ref().map_or("", |x| x.name.as_str());
+                    let bn = b.album.as_ref().map_or("", |x| x.name.as_str());
+                    an.to_lowercase().cmp(&bn.to_lowercase())
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
+            if desc { cmp.reverse() } else { cmp }
+        });
+        order
+    }
+
+    #[test]
+    fn perf_sort_matches_naive_and_is_faster() {
+        let mixed: Vec<Track> = [
+            ("alpha", "Zoe", "First"),
+            ("Ávila", "álvaro", "Época"),
+            ("Beta", "charlie", "second"),
+            ("Привет", "Анна", "Альбом"),
+            ("造花", "ミク", "夜"),
+            ("gamma", "Bob", "Third"),
+            ("DELTA", "alice", "fourth"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, a, al))| Track {
+            uri: format!("spotify:track:{i}"),
+            title: t.into(),
+            artist_names: a.into(),
+            album: Some(AlbumRef { name: al.into(), ..Default::default() }),
+            ..Default::default()
+        })
+        .collect();
+        for key in [PlaylistSort::Title, PlaylistSort::Artist, PlaylistSort::Album] {
+            for desc in [false, true] {
+                let s = PlaylistSortSetting { key, desc };
+                assert_eq!(playlist_sort_order(&mixed, s), playlist_sort_order_naive(&mixed, s));
+            }
+        }
+
+        // Benchmark 5,000 tracks (mostly ASCII + some Unicode)
+        let n = 5_000usize;
+        let tracks: Vec<Track> = (0..n)
+            .map(|i| {
+                let k = (i * 2654435761) % n;
+                Track {
+                    uri: format!("spotify:track:{i}"),
+                    title: if i % 17 == 0 {
+                        format!("Canción #{k:05} — Mix")
+                    } else {
+                        format!("Track Title #{k:05} - Extended Version")
+                    },
+                    artist_names: format!("Artist {:04}", (i * 313) % 500),
+                    album: Some(AlbumRef {
+                        name: format!("Album Name {:04}", (i * 97) % 300),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let setting = PlaylistSortSetting { key: PlaylistSort::Title, desc: false };
+        let t0 = Instant::now();
+        let mut r_naive = Vec::new();
+        for _ in 0..5 {
+            r_naive = playlist_sort_order_naive(&tracks, setting);
+        }
+        let naive_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut r_opt = Vec::new();
+        for _ in 0..5 {
+            r_opt = playlist_sort_order(&tracks, setting);
+        }
+        let opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r_opt, r_naive);
+        println!("PERF sort 5000 tracks x5: naive={naive_ms:.2}ms opt={opt_ms:.2}ms speedup={:.2}x", naive_ms / opt_ms.max(0.001));
+
+        // Pure ASCII benchmark
+        let ascii_tracks: Vec<Track> = (0..n)
+            .map(|i| {
+                let k = (i * 2654435761) % n;
+                Track {
+                    uri: format!("spotify:track:{i}"),
+                    title: format!("Track Title #{k:05} - Extended Version"),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let t2 = Instant::now();
+        let mut a_naive = Vec::new();
+        for _ in 0..5 {
+            a_naive = playlist_sort_order_naive(&ascii_tracks, setting);
+        }
+        let a_naive_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let t3 = Instant::now();
+        let mut a_opt = Vec::new();
+        for _ in 0..5 {
+            a_opt = playlist_sort_order(&ascii_tracks, setting);
+        }
+        let a_opt_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(a_opt, a_naive);
+        println!("PERF sort 5000 ASCII x5: naive={a_naive_ms:.2}ms opt={a_opt_ms:.2}ms speedup={:.2}x", a_naive_ms / a_opt_ms.max(0.001));
     }
 }

@@ -1138,7 +1138,9 @@ impl Desk {
             if !ui.clip.intersects(&b) {
                 continue;
             }
-            self.v.right_targets.push((b, Menu::track(t.clone(), None)));
+            if ui.ctx.input.secondary_clicked && ui.ctx.input.pointer.is_some_and(|p| b.contains(p)) {
+                self.v.right_targets.push((b, Menu::track(t.clone(), None)));
+            }
             let r = row_hit(ui, ("episode", &e.uri), b, &e.name);
             let on = self.current(&e.uri);
             let inside = r.hovered || self.over(ui, b);

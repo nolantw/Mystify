@@ -116,6 +116,9 @@ pub enum ApiRequest {
         uris: Vec<String>,
     },
     Profile,
+    SpotifyGet {
+        url: String,
+    },
 }
 
 /// Result of running an [`ApiRequest`] on the worker.
@@ -575,6 +578,14 @@ async fn run(api: ApiClient, user: &str, req: ApiRequest) -> Result<ApiOutcome, 
                 "username": p.username,
                 "displayName": p.display_name,
             }))
+        }
+        ApiRequest::SpotifyGet { url } => {
+            signed_in(user)?;
+            let safe = super::spicetify::is_safe_spotify_get_path(&url).ok_or_else(|| {
+                format!("{url} needs your Spotify account, which Mystify does not share with extensions.")
+            })?;
+            let data = api.get_json(&safe).await.map_err(failed("Spotify request failed"))?;
+            ApiOutcome::ok(data)
         }
     })
 }

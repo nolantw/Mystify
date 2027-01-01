@@ -379,7 +379,8 @@ pub(super) async fn apply(
             }
         }
         "pause" | "resume" => player.send(PlayerCommand::SetPaused(endpoint == "pause")),
-        "seek_to" => player.seek_ms(
+        "seek_to" => player.seek_ms_guarded(
+            s.playback_generation,
             c["value"]
                 .as_u64()
                 .or_else(|| c["position"].as_u64())?

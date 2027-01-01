@@ -1,5 +1,5 @@
 //! The song outside the window on macOS: its cover and name in the menu bar with a card to open,
-//! and, when asked for, the same card growing out of the notch.
+//! and, when asked for, the same card growing out of the notch or lying on the desktop.
 //!
 //! The window may be covered or hidden, and gets no frames then. So the page only hands over what
 //! plays, and a timer moves the time and the lyrics while a card is open.
@@ -7,13 +7,14 @@ use super::*;
 use crate::i18n::tr;
 use crate::menubar::Command as C;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAnimationContext, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSButton,
-    NSColor, NSEvent, NSEventMask, NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSPopover,
-    NSPopoverBehavior, NSScreen, NSSlider, NSStatusBarButton, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewController, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSCellImagePosition, NSColor, NSEvent, NSEventMask, NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode,
+    NSPanel, NSPopover, NSPopoverBehavior, NSScreen, NSScrollElasticity, NSScrollView, NSSlider, NSStatusBarButton, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSViewController, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{NSData, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSTimer};
 use std::cell::{Cell, RefCell};
@@ -21,15 +22,27 @@ use std::sync::Mutex;
 
 pub mod lock;
 
-const CARD: NSSize = NSSize::new(300., 570.);
+/// The menu bar card. Its lower part shows the lyrics, or the shelves once they are opened.
+const CARD: NSSize = NSSize::new(300., 504.);
 /// Below the notch.
-const ISLAND: NSSize = NSSize::new(400., 186.);
+const ISLAND: NSSize = NSSize::new(400., 204.);
+/// On the desktop, where the shelves are always open.
+const WIDGET: NSSize = NSSize::new(344., 464.);
+/// Where the lower part of the card and of the island begins.
+const LOWER: [f64; 2] = [366., 132.];
+/// A row of covers with its title, and two of them.
+const SHELF: f64 = 130.;
+const SHELVES: f64 = 2. * SHELF + 6.;
+/// The side of a cover on a shelf.
+const TILE: f64 = 70.;
 /// The cover left of the closed notch. Nothing at the right, where the icons of other apps are.
 const WING: f64 = 36.;
 /// The corners of the open island.
 const ROUND: f64 = 22.;
 /// Just above the menu bar and its icons.
 const LEVEL: isize = 26;
+/// `kCGDesktopIconWindowLevelKey`: the widget lies just above the icons and below every window.
+const DESKTOP_ICONS: i32 = 18;
 /// A long name would push the icons of other apps behind the notch.
 const TITLE_CHARS: usize = 28;
 
@@ -69,6 +82,8 @@ impl Now {
 enum Shape {
     Tall,
     Wide,
+    /// The one on the desktop.
+    Widget,
     Lock(f64),
 }
 
@@ -83,6 +98,35 @@ struct Card {
     elapsed: Retained<NSTextField>,
     total: Retained<NSTextField>,
     lines: Vec<Retained<NSTextField>>,
+    /// Swaps the lyrics for the shelves and back.
+    more: Option<Retained<NSButton>>,
+    shelves: Option<Shelves>,
+}
+
+/// What comes next and the playlists to start instead.
+struct Shelves {
+    view: Retained<Ground>,
+    queue: Shelf,
+    playlists: Shelf,
+}
+
+/// Covers side by side, which scroll to the right.
+struct Shelf {
+    scroll: Retained<Sideways>,
+    row: Retained<Ground>,
+    action: Sel,
+    shown: RefCell<Option<Vec<Item>>>,
+    /// Covers with the address of their picture, which may still be loading.
+    covers: RefCell<Vec<(String, Retained<NSImageView>)>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Item {
+    title: String,
+    by: String,
+    art: Option<String>,
+    /// Stands in for the cover.
+    symbol: &'static str,
 }
 
 struct Island {
@@ -100,6 +144,14 @@ thread_local! {
     static NOW: RefCell<Now> = RefCell::default();
     static POPOVER: RefCell<Option<(Retained<NSPopover>, Card)>> = const { RefCell::new(None) };
     static NOTCH: RefCell<Option<Island>> = const { RefCell::new(None) };
+    static WIDGET_CARD: RefCell<Option<(Retained<NSPanel>, Card)>> = const { RefCell::new(None) };
+    static LISTS: RefCell<Lists> = RefCell::default();
+    /// Whether the shelves are open in the menu bar and in the notch.
+    static OPENED: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    /// Pictures of the shelves by address. `None` is still loading.
+    static COVERS: RefCell<HashMap<String, Option<Retained<NSImage>>>> = RefCell::default();
+    /// Pictures to load with the next look at the page.
+    static WANTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
     /// The coming look at where the pointer is.
     static HOVER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
@@ -108,7 +160,76 @@ thread_local! {
 type Answer<T> = Mutex<Option<(String, Option<T>)>>;
 static COVER: Answer<Vec<u8>> = Mutex::new(None);
 static LYRICS: Answer<Arc<Page>> = Mutex::new(None);
-static SEEK: Mutex<Option<u64>> = Mutex::new(None);
+/// The tracks of a playlist that was not known yet.
+static LOADED: Answer<Page> = Mutex::new(None);
+/// Pictures of the shelves that arrived.
+static PICTURES: Mutex<Vec<(String, Option<Vec<u8>>)>> = Mutex::new(Vec::new());
+static ASKED: Mutex<Option<Ask>> = Mutex::new(None);
+
+/// What was chosen in a card and waits for the page.
+enum Ask {
+    Seek(u64),
+    /// A song of the queue, by its place and address, because the queue may have moved on.
+    Next(usize, String),
+    Playlist(String),
+}
+
+fn ask(what: Ask) {
+    if let Ok(mut asked) = ASKED.lock() {
+        *asked = Some(what)
+    }
+    tray::wake()
+}
+
+/// What the cards offer besides the song.
+#[derive(Default)]
+struct Lists {
+    signed_in: bool,
+    upcoming: Arc<Vec<mystify_player::UpcomingItem>>,
+    library: Option<Arc<Page>>,
+}
+
+impl Lists {
+    /// The playlists in the order of the library.
+    fn playlists(&self) -> impl Iterator<Item = &LibraryItem> {
+        let items = if let Some(Page::Library(l)) = self.library.as_deref() { &l.items[..] } else { &[] };
+        // shortcut: the first hundred, a library with more needs tiles that are made while it scrolls.
+        items.iter().filter(|i| matches!(i.kind, LibraryKind::LikedSongs | LibraryKind::Playlist)).take(100)
+    }
+}
+
+/// The size of the card in the menu bar (0) or below the notch (1).
+fn card_size(n: usize) -> NSSize {
+    let closed = [CARD, ISLAND][n];
+    if OPENED.get()[n] { NSSize::new(closed.width, LOWER[n] + SHELVES) } else { closed }
+}
+
+/// The place in the queue of the song that was clicked at `n`.
+fn queue_place(upcoming: &[mystify_player::UpcomingItem], n: usize, uri: &str) -> Option<usize> {
+    let same = |i: &mystify_player::UpcomingItem| i.track.uri == uri;
+    if upcoming.get(n).is_some_and(same) { Some(n) } else { upcoming.iter().position(same) }
+}
+
+define_class!(
+    /// Scrolls sideways, also with the wheel of a mouse.
+    #[unsafe(super(NSScrollView))]
+    #[thread_kind = MainThreadOnly]
+    struct Sideways;
+
+    impl Sideways {
+        #[unsafe(method(scrollWheel:))]
+        fn wheel(&self, event: &NSEvent) {
+            if event.hasPreciseScrollingDeltas() || event.scrollingDeltaX() != 0. {
+                return unsafe { msg_send![super(self), scrollWheel: event] };
+            }
+            let clip = self.contentView();
+            let mut to = clip.bounds();
+            to.origin.x -= event.scrollingDeltaY() * 24.;
+            clip.scrollToPoint(clip.constrainBoundsRect(to).origin);
+            self.reflectScrolledClipView(&clip)
+        }
+    }
+);
 
 define_class!(
     /// The ground of a card. The one of the island opens under the pointer.
@@ -142,10 +263,25 @@ define_class!(
                 now.position = Some((ms, Instant::now()));
                 ms
             });
-            if let Ok(mut seek) = SEEK.lock() {
-                *seek = Some(ms)
+            ask(Ask::Seek(ms))
+        }
+        #[unsafe(method(mystifyNext:))]
+        fn next(&self, row: &NSButton) {
+            let n = row.tag() as usize;
+            if let Some(uri) = LISTS.with_borrow(|l| l.upcoming.get(n).map(|i| i.track.uri.clone())) {
+                ask(Ask::Next(n, uri))
             }
-            tray::wake()
+        }
+        #[unsafe(method(mystifyPlaylist:))]
+        fn playlist(&self, tile: &NSButton) {
+            let n = tile.tag() as usize;
+            if let Some(uri) = LISTS.with_borrow(|l| l.playlists().nth(n).map(|i| i.uri.clone())) {
+                ask(Ask::Playlist(uri))
+            }
+        }
+        #[unsafe(method(mystifyMore:))]
+        fn more(&self, button: &NSButton) {
+            open_shelves(button.tag() as usize)
         }
         #[unsafe(method(mystifyShow:))]
         fn show(&self, _sender: Option<&AnyObject>) {
@@ -217,10 +353,12 @@ fn button(mtm: MainThreadMarker, to: &NSView, frame: NSRect, name: &str, label: 
 
 impl Card {
     fn new(mtm: MainThreadMarker, shape: Shape) -> Self {
-        let wide = shape == Shape::Wide;
+        let wide = matches!(shape, Shape::Wide | Shape::Widget);
         let (size, picture_at, x, y, w) = match shape {
-            Shape::Tall => (CARD, at(16., 16., 268., 268.), 16., 294., 268.),
-            Shape::Wide => (ISLAND, at(20., 8., 92., 92.), 128., 8., ISLAND.width - 148.),
+            Shape::Tall => (card_size(0), at(50., 16., 200., 200.), 16., 226., 268.),
+            Shape::Widget => (WIDGET, at(16., 16., 92., 92.), 122., 14., WIDGET.width - 138.),
+            // Always as tall as it can be. The island shows a part of it.
+            Shape::Wide => (NSSize::new(ISLAND.width, LOWER[1] + SHELVES), at(20., 8., 92., 92.), 128., 8., ISLAND.width - 148.),
             Shape::Lock(side) => (NSSize::new(side, side + 136.), at(0., 0., side, side), 0., side + 16., side),
         };
         let view = ground(mtm, NSRect::new(NSPoint::new(0., 0.), size));
@@ -254,7 +392,7 @@ impl Card {
         // Four buttons on the lock screen, five elsewhere.
         let (step, first) = match shape {
             Shape::Tall => (52., -2.),
-            Shape::Wide => (40., -2.),
+            Shape::Wide | Shape::Widget => (40., -2.),
             Shape::Lock(_) => (60., -1.5),
         };
         let place = |n: f64| at(x + w * 0.5 + (first + n) * step - 16., row, 32., 32.);
@@ -277,23 +415,86 @@ impl Card {
             }
         }
         let (top, count, height) = match shape {
-            Shape::Tall => (row + 44., 5, 28.),
-            Shape::Wide => (112., 3, 21.),
+            Shape::Tall => (LOWER[0], 5, 26.),
+            Shape::Wide => (LOWER[1], 3, 21.),
+            Shape::Widget => (118., 3, 24.),
             Shape::Lock(_) => (0., 0, 0.),
         };
         let lines = (0..count)
             .map(|n| label(mtm, &view, at(16., top + n as f64 * height, size.width - 32., height), if n == count / 2 { 14. } else { 12. }, n == count / 2, true))
             .collect();
-        Self { view: Retained::into_super(view), cover, title, artist, toggle, like, seek, elapsed, total, lines }
+        let place = match shape {
+            Shape::Tall => Some(0),
+            Shape::Wide => Some(1),
+            _ => None,
+        };
+        let more = place.map(|n| {
+            let b = button(mtm, &view, at(16., top - 26., size.width - 32., 22.), "chevron.down", "");
+            b.setTitle(&NSString::from_str(&format!("{} · {} ", tr("Queue"), tr("Playlists"))));
+            b.setFont(Some(&NSFont::systemFontOfSize(12.)));
+            b.setImagePosition(NSCellImagePosition::ImageTrailing);
+            b.setTag(n as isize);
+            unsafe {
+                b.setTarget(Some(&view));
+                b.setAction(Some(sel!(mystifyMore:)));
+            }
+            b
+        });
+        let shelves = (count > 0).then(|| {
+            let y = if place.is_some() { top } else { top + count as f64 * height + 8. };
+            let ground = ground(mtm, at(0., y, size.width, SHELVES));
+            view.addSubview(&ground);
+            let queue = Shelf::new(mtm, &ground, 0., tr("Next in queue"), sel!(mystifyNext:));
+            let playlists = Shelf::new(mtm, &ground, SHELF, tr("Playlists"), sel!(mystifyPlaylist:));
+            Shelves { view: ground, queue, playlists }
+        });
+        let card = Self { view: Retained::into_super(view), cover, title, artist, toggle, like, seek, elapsed, total, lines, more, shelves };
+        if let Some(n) = place {
+            card.open(OPENED.get()[n])
+        }
+        card
+    }
+
+    /// Shows the shelves in place of the lyrics.
+    fn open(&self, open: bool) {
+        for l in &self.lines {
+            l.setHidden(open)
+        }
+        if let Some(s) = &self.shelves {
+            s.view.setHidden(!open)
+        }
+        if let Some(b) = &self.more {
+            b.setImage(symbol(if open { "chevron.up" } else { "chevron.down" }, "").as_deref())
+        }
+    }
+
+    fn lists(&self, lists: &Lists) {
+        // Nothing is loaded for shelves that nobody sees.
+        let Some(s) = self.shelves.as_ref().filter(|s| !s.view.isHidden()) else { return };
+        let songs = lists.upcoming.iter().take(30).map(|i| Item {
+            title: item_title(&i.track.uri, &i.track.title).into(),
+            by: i.track.artist_names.clone(),
+            art: i.track.art.pick(140),
+            symbol: "music.note",
+        });
+        s.queue.fill(songs.collect(), tr("Nothing up next"));
+        let playlists = lists.playlists().map(|i| Item {
+            title: item_title(&i.uri, &i.name).into(),
+            by: String::new(),
+            art: i.art.pick(140),
+            symbol: if i.kind == LibraryKind::LikedSongs { "heart.fill" } else { "music.note.list" },
+        });
+        s.playlists.fill(playlists.collect(), tr("No playlists yet"))
     }
 
     fn song(&self, now: &Now) {
         self.cover.setImage(now.cover.as_deref().or(symbol("music.note", "").as_deref()));
-        self.title.setStringValue(&NSString::from_str(&now.title));
+        self.title.setStringValue(&NSString::from_str(if now.uri.is_empty() { tr("Nothing playing") } else { &now.title }));
         self.artist.setStringValue(&NSString::from_str(&now.artist));
         let (name, text) = if now.playing { ("pause.fill", tr("Pause")) } else { ("play.fill", tr("Play")) };
         face(&self.toggle, name, text);
         face(&self.like, if now.liked { "heart.fill" } else { "heart" }, tr("Like"));
+        LISTS.with_borrow(|l| self.lists(l));
         self.time(now)
     }
 
@@ -301,8 +502,8 @@ impl Card {
         let ms = now.ms();
         self.seek.setEnabled(now.duration_ms > 0);
         self.seek.setDoubleValue(ms as f64 / now.duration_ms.max(1) as f64);
-        self.elapsed.setStringValue(&NSString::from_str(&clock(ms)));
-        self.total.setStringValue(&NSString::from_str(&clock(now.duration_ms)));
+        write(&self.elapsed, &clock(ms));
+        write(&self.total, &clock(now.duration_ms));
         if self.lines.is_empty() {
             return;
         }
@@ -313,14 +514,165 @@ impl Card {
         let middle = self.lines.len() / 2;
         let (words, sung) = found.unwrap_or_else(|| {
             let mut words = vec![String::new(); self.lines.len()];
-            words[middle] = if now.loading { tr("Loading lyrics…") } else { tr("No lyrics found for this track.") }.into();
+            if !now.uri.is_empty() {
+                words[middle] = if now.loading { tr("Loading lyrics…") } else { tr("No lyrics found for this track.") }.into()
+            }
             (words, false)
         });
         for (n, (l, words)) in self.lines.iter().zip(&words).enumerate() {
-            l.setStringValue(&NSString::from_str(words));
+            write(l, words);
             let color = if n == middle && sung { NSColor::labelColor() } else { NSColor::secondaryLabelColor() };
             l.setTextColor(Some(&color))
         }
+    }
+}
+
+impl Shelf {
+    fn new(mtm: MainThreadMarker, to: &Ground, y: f64, title: &str, action: Sel) -> Self {
+        let width = to.frame().size.width;
+        label(mtm, to, at(16., y, width - 32., 17.), 12., true, false).setStringValue(&NSString::from_str(title));
+        let scroll: Retained<Sideways> = {
+            let this = Sideways::alloc(mtm).set_ivars(());
+            unsafe { msg_send![super(this), initWithFrame: at(0., y + 21., width, SHELF - 25.)] }
+        };
+        scroll.setDrawsBackground(false);
+        scroll.setVerticalScrollElasticity(NSScrollElasticity::None);
+        let row = ground(mtm, scroll.bounds());
+        scroll.setDocumentView(Some(&row));
+        to.addSubview(&scroll);
+        Self { scroll, row, action, shown: RefCell::default(), covers: RefCell::default() }
+    }
+
+    /// Lays out `items` if they changed, and puts in the pictures that are there by now.
+    fn fill(&self, items: Vec<Item>, empty: &str) {
+        if self.shown.borrow().as_ref() != Some(&items) {
+            self.lay(&items, empty);
+            self.shown.replace(Some(items));
+        }
+        COVERS.with_borrow(|all| {
+            for (url, v) in &*self.covers.borrow() {
+                if let Some(Some(image)) = all.get(url) {
+                    v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                    v.setImage(Some(image))
+                }
+            }
+        })
+    }
+
+    fn lay(&self, items: &[Item], empty: &str) {
+        let mtm = self.row.mtm();
+        for v in self.row.subviews().iter() {
+            v.removeFromSuperview()
+        }
+        let view = self.scroll.frame().size;
+        let width = (32. + items.len() as f64 * (TILE + 10.) - 10.).max(view.width);
+        self.row.setFrameSize(NSSize::new(width, view.height));
+        // The place is kept while only the playlists' order or pictures change.
+        if self.action == sel!(mystifyNext:) {
+            self.scroll.contentView().scrollToPoint(NSPoint::new(0., 0.))
+        }
+        if items.is_empty() {
+            let l = label(mtm, &self.row, at(16., 28., view.width - 32., 17.), 12., false, true);
+            l.setStringValue(&NSString::from_str(empty));
+            l.setTextColor(Some(&NSColor::secondaryLabelColor()))
+        }
+        let covers = items.iter().enumerate().filter_map(|(n, item)| {
+            let x = 16. + n as f64 * (TILE + 10.);
+            let cover = picture(mtm, &self.row, at(x, 0., TILE, TILE), 6.);
+            paint(&cover, &NSColor::colorWithWhite_alpha(1., 0.1));
+            cover.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+            cover.setImage(symbol(item.symbol, "").as_deref());
+            label(mtm, &self.row, at(x - 2., TILE + 4., TILE + 4., 15.), 11., false, false).setStringValue(&NSString::from_str(&item.title));
+            let by = label(mtm, &self.row, at(x - 2., TILE + 18., TILE + 4., 14.), 10., false, false);
+            by.setStringValue(&NSString::from_str(&item.by));
+            by.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            // Over all of it, and unseen: the title is what a screen reader tells.
+            let press = NSButton::initWithFrame(NSButton::alloc(mtm), at(x, 0., TILE, view.height));
+            let name = if item.by.is_empty() { item.title.clone() } else { format!("{} · {}", item.title, item.by) };
+            press.setTitle(&NSString::from_str(&name));
+            press.setToolTip(Some(&NSString::from_str(&name)));
+            press.setTransparent(true);
+            press.setTag(n as isize);
+            unsafe {
+                press.setTarget(Some(&self.row));
+                press.setAction(Some(self.action));
+            }
+            self.row.addSubview(&press);
+            let url = item.art.clone()?;
+            COVERS.with_borrow_mut(|all| {
+                if !all.contains_key(&url) {
+                    all.insert(url.clone(), None);
+                    WANTED.with_borrow_mut(|w| w.push(url.clone()))
+                }
+            });
+            Some((url, cover))
+        });
+        let covers = covers.collect();
+        self.covers.replace(covers);
+        if WANTED.with_borrow(|w| !w.is_empty()) {
+            tray::wake()
+        }
+    }
+}
+
+/// Opens or closes the shelves in the menu bar (0) or below the notch (1).
+fn open_shelves(n: usize) {
+    let mut opened = OPENED.get();
+    opened[n] ^= true;
+    OPENED.set(opened);
+    if n == 0 {
+        let popover = POPOVER.with_borrow(|p| p.as_ref().map(|(p, card)| {
+            card.open(opened[0]);
+            p.clone()
+        }));
+        if let Some(p) = popover {
+            p.setContentSize(card_size(0))
+        }
+    } else {
+        NOTCH.with_borrow(|i| if let Some(i) = i {
+            i.card.open(opened[1]);
+            i.panel.setFrame_display(island_frame(i.notch, i.open), true);
+            i.lay(i.open)
+        })
+    }
+    show_song()
+}
+
+/// Takes in the pictures that arrived and asks for the ones that are missing. Whether any came.
+fn pictures(d: &Desk) -> bool {
+    let came = PICTURES.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+    let any = !came.is_empty();
+    COVERS.with_borrow_mut(|all| {
+        // Those on a shelf stay there. The others are read from the disk again.
+        if all.len() > 400 {
+            all.retain(|_, image| image.is_none())
+        }
+        for (url, bytes) in came {
+            match bytes.and_then(|b| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&b))) {
+                Some(image) => { all.insert(url, Some(image)); }
+                // Tried again when the shelf is laid out anew.
+                None => { all.remove(&url); }
+            }
+        }
+    });
+    for url in WANTED.take() {
+        let jobs = d.jobs.clone();
+        tokio::spawn(async move {
+            let bytes = jobs.cover_file(url.clone()).await;
+            if let Ok(mut p) = PICTURES.lock() {
+                p.push((url, bytes))
+            }
+            tray::wake()
+        });
+    }
+    any
+}
+
+/// Only what changed, as this runs five times a second.
+fn write(l: &NSTextField, text: &str) {
+    let text = NSString::from_str(text);
+    if l.stringValue() != text {
+        l.setStringValue(&text)
     }
 }
 
@@ -383,7 +735,8 @@ fn island_frame(notch: NSRect, open: bool) -> NSRect {
     if !open {
         return at(notch.origin.x - WING, notch.origin.y, notch.size.width + WING, notch.size.height);
     }
-    at(notch.origin.x + (notch.size.width - ISLAND.width) * 0.5, notch.origin.y - ISLAND.height, ISLAND.width, notch.size.height + ISLAND.height)
+    let size = card_size(1);
+    at(notch.origin.x + (notch.size.width - size.width) * 0.5, notch.origin.y - size.height, size.width, notch.size.height + size.height)
 }
 
 /// A clear window that floats over the others and takes clicks without coming to the front.
@@ -401,6 +754,8 @@ fn overlay(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSPanel> {
     panel.setHasShadow(false);
     panel.setHidesOnDeactivate(false);
     panel.setBecomesKeyOnlyIfNeeded(true);
+    // Else macOS pushes it down when an app goes full screen, and leaves it there.
+    panel.setMovable(false);
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle,
     );
@@ -550,9 +905,9 @@ fn open_island(open: bool) {
     tray::wake()
 }
 
-/// Opens or closes the card below the icon in the menu bar. False when nothing plays.
+/// Opens or closes the card below the icon in the menu bar. False until someone is signed in.
 pub fn toggle_popover(button: &NSStatusBarButton) -> bool {
-    if NOW.with_borrow(|n| n.uri.is_empty()) {
+    if !LISTS.with_borrow(|l| l.signed_in) {
         return false;
     }
     let Some(mtm) = MainThreadMarker::new() else { return false };
@@ -566,10 +921,12 @@ pub fn toggle_popover(button: &NSStatusBarButton) -> bool {
     let holder = NSViewController::new(mtm);
     holder.setView(&card.view);
     popover.setContentViewController(Some(&holder));
-    popover.setContentSize(CARD);
+    popover.setContentSize(card_size(0));
     popover.setBehavior(NSPopoverBehavior::Transient);
     POPOVER.set(Some((popover.clone(), card)));
     show_song();
+    // The card hangs from the middle of the icon, which would move with the length of each name.
+    tray::hold_width(true);
     popover.showRelativeToRect_ofView_preferredEdge(button.bounds(), button, NSRectEdge::MinY);
     // Transient popovers of an app in the background miss clicks into other apps.
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -594,7 +951,7 @@ fn close_popover() {
 }
 
 fn seen() -> bool {
-    popover_open() || NOTCH.with_borrow(|i| i.as_ref().is_some_and(|i| i.open))
+    popover_open() || NOTCH.with_borrow(|i| i.as_ref().is_some_and(|i| i.open)) || WIDGET_CARD.with_borrow(|w| w.is_some())
 }
 
 /// Moves the time and the lyrics while a card can be seen.
@@ -604,6 +961,9 @@ fn watch() {
             return;
         }
         let tick = block2::RcBlock::new(|t: std::ptr::NonNull<NSTimer>| {
+            if !popover_open() {
+                tray::hold_width(false)
+            }
             if !seen() {
                 unsafe { t.as_ref() }.invalidate();
                 TIMER.set(None);
@@ -612,6 +972,12 @@ fn watch() {
             NOW.with_borrow(|now| {
                 POPOVER.with_borrow(|p| if let Some((_, c)) = p { c.time(now) });
                 NOTCH.with_borrow(|i| if let Some(i) = i.as_ref().filter(|i| i.open) { i.card.time(now) });
+                WIDGET_CARD.with_borrow(|w| {
+                    // Windows cover the desktop most of the time.
+                    if let Some((_, c)) = w.as_ref().filter(|(p, _)| p.occlusionState().contains(NSWindowOcclusionState::Visible)) {
+                        c.time(now)
+                    }
+                });
             });
             // AppKit does not always tell that the pointer left.
             let left = NOTCH.with_borrow(|i| i.as_ref().is_some_and(|i| i.open && !pointed(island_frame(i.notch, true))));
@@ -627,12 +993,56 @@ fn show_song() {
     NOW.with_borrow(|now| {
         POPOVER.with_borrow(|p| if let Some((_, c)) = p { c.song(now) });
         NOTCH.with_borrow(|i| if let Some(i) = i { i.song(now) });
+        WIDGET_CARD.with_borrow(|w| if let Some((_, c)) = w { c.song(now) });
         lock::show_song(now)
     })
 }
 
-/// Builds the island again, in the language of today.
+/// Puts the card on the desktop or takes it away. It can be dragged, and stays where it was left.
+fn place_widget(wanted: bool) {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowLevelForKey(key: i32) -> i32;
+    }
+    if WIDGET_CARD.with_borrow(|w| w.is_some()) == wanted {
+        return;
+    }
+    if let Some((old, _)) = WIDGET_CARD.take() {
+        // The next one saves its place under the same name.
+        old.setFrameAutosaveName(&NSString::new());
+        return old.orderOut(None);
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let area = NSScreen::mainScreen(mtm).map_or(NSRect::ZERO, |s| s.visibleFrame());
+    let corner = NSPoint::new(area.origin.x + 24., area.origin.y + area.size.height - WIDGET.height - 24.);
+    let panel = overlay(mtm, NSRect::new(corner, WIDGET));
+    panel.setLevel(unsafe { CGWindowLevelForKey(DESKTOP_ICONS) } as isize + 1);
+    panel.setMovable(true);
+    panel.setMovableByWindowBackground(true);
+    let back = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), NSRect::new(NSPoint::new(0., 0.), WIDGET));
+    back.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    back.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    // Else it turns grey whenever another app is in front.
+    back.setState(NSVisualEffectState::Active);
+    rounded(&back, ROUND);
+    let card = Card::new(mtm, Shape::Widget);
+    back.addSubview(&card.view);
+    panel.setContentView(Some(&back));
+    let name = NSString::from_str("MystifyWidget");
+    panel.setFrameUsingName(&name);
+    // Only the place is kept, as the size may be of an older version.
+    let old = panel.frame();
+    panel.setFrame_display(at(old.origin.x, old.origin.y + old.size.height - WIDGET.height, WIDGET.width, WIDGET.height), false);
+    panel.setFrameAutosaveName(&name);
+    panel.orderFrontRegardless();
+    WIDGET_CARD.set(Some((panel, card)));
+    show_song();
+    watch()
+}
+
+/// Builds the island and the widget again, in the language of today.
 pub fn refresh_language() {
+    place_widget(false);
     if let Some(i) = NOTCH.take() {
         i.panel.orderOut(None)
     }
@@ -664,8 +1074,10 @@ fn place_island(wanted: bool) {
 }
 
 /// Takes over what plays. Runs with every frame, and without one when the player reports something.
-pub fn sync(desk: Option<&mut Desk>) {
+pub fn sync(desk: Option<&mut Desk>, ctx: Option<&mut Context>) {
     let Some(d) = desk else {
+        LISTS.set(Lists::default());
+        place_widget(false);
         if NOW.with_borrow(|n| !n.uri.is_empty()) {
             NOW.set(Now::default());
             tray::song(None);
@@ -674,17 +1086,29 @@ pub fn sync(desk: Option<&mut Desk>) {
         lock::sync(false);
         return place_island(false);
     };
-    if let Some(ms) = SEEK.lock().ok().and_then(|mut s| s.take()) {
-        d.seek_active(ms)
-    }
     // Without frames `audio` is old, but the player here knows better.
     let a = if d.v.connect_remote.is_empty() { d.apply_upnp_display(&d.player.snapshot()) } else { d.audio.clone() };
+    // Waits for the next wake while there is no context, which comes right after a click.
+    if let Some(ctx) = ctx {
+        answer(d, ctx, &a.upcoming)
+    }
     let song = a.now_playing.as_ref().filter(|_| a.playing || a.paused || a.audio_loading);
     let uri = song.map_or("", |t| t.uri.as_str());
     let playing = a.is_playing();
     let liked = song.is_some_and(|t| d.saved(&t.uri));
     let new = NOW.with_borrow(|n| n.uri != uri);
-    let mut changed = new;
+    // Pages are dropped while the window is minimized, but the playlists stay on offer.
+    let library = d.pages.get(&Route::library());
+    let mut changed = LISTS.with_borrow_mut(|l| {
+        let known = library.is_none_or(|new| l.library.as_ref().is_some_and(|old| Arc::ptr_eq(old, new)));
+        let same = l.signed_in && known && Arc::ptr_eq(&l.upcoming, &a.upcoming);
+        if !same {
+            *l = Lists { signed_in: true, upcoming: a.upcoming.clone(), library: library.cloned().or(l.library.take()) }
+        }
+        !same
+    });
+    changed |= new;
+    changed |= pictures(d);
     NOW.with_borrow_mut(|now| {
         if new {
             *now = Now { uri: uri.into(), ..Default::default() };
@@ -734,9 +1158,7 @@ pub fn sync(desk: Option<&mut Desk>) {
         ROOM.set((false, Instant::now()));
         tray::song(Some(("", NOW.with_borrow(|n| n.cover.clone()))))
     }
-    if uri.is_empty() {
-        close_popover()
-    }
+    place_widget(d.extra.desktop_widget);
     place_island(d.extra.notch && !uri.is_empty());
     lock::sync(d.extra.lock_screen)
 }
@@ -755,6 +1177,46 @@ fn load_cover(t: &Track, size: u32) {
         };
         if let Ok(mut cover) = COVER.lock() {
             *cover = Some((uri, bytes))
+        }
+        tray::wake()
+    });
+}
+
+/// Carries out what was chosen in a card.
+fn answer(d: &mut Desk, ctx: &mut Context, upcoming: &[mystify_player::UpcomingItem]) {
+    match ASKED.lock().ok().and_then(|mut a| a.take()) {
+        Some(Ask::Seek(ms)) => d.seek_active(ms),
+        Some(Ask::Next(n, uri)) => {
+            if let Some(n) = queue_place(upcoming, n, &uri) {
+                d.play_next_up(ctx, n)
+            }
+        }
+        Some(Ask::Playlist(uri)) => start_playlist(d, uri),
+        None => {}
+    }
+    match LOADED.lock().ok().and_then(|mut l| l.take()) {
+        Some((_, Some(Page::List(l)))) => play_list(d, &l),
+        Some(_) => ctx.toast(Some(Icon::Warning), tr("Couldn’t load this item. Check your connection and try again.")),
+        None => {}
+    }
+}
+
+fn play_list(d: &mut Desk, l: &PlaylistPage) {
+    let tracks = d.playlist_tracks_ordered(l);
+    d.start_collection(item_title(&l.uri, &l.title), &l.uri, &tracks, None)
+}
+
+/// Starts a playlist, loading it apart from the pages like the lyrics.
+fn start_playlist(d: &mut Desk, uri: String) {
+    let route = Route::item(&uri);
+    if let Some(Page::List(l)) = d.pages.get(&route).cloned().as_deref() {
+        return play_list(d, l);
+    }
+    let jobs = d.jobs.clone();
+    tokio::spawn(async move {
+        let page = jobs.fetch(&route).await.ok();
+        if let Ok(mut loaded) = LOADED.lock() {
+            *loaded = Some((uri, page))
         }
         tray::wake()
     });
@@ -811,6 +1273,18 @@ mod tests {
         assert_eq!(around(&l, 4000, 8000, 3).unwrap(), (vec!["two".into(), "three".into(), "four".into()], false));
         assert_eq!(around(&l, 9000, 0, 1).unwrap().0, ["four"]);
         assert!(around(&lyrics::Lyrics::default(), 0, 0, 3).is_none());
+    }
+
+    #[test]
+    fn a_clicked_song_is_found_after_the_queue_moved_on() {
+        let song = |uri: &str| mystify_player::UpcomingItem {
+            source: mystify_player::UpcomingSource::UserQueue(0),
+            track: Track { uri: uri.into(), ..Default::default() },
+        };
+        let queue = [song("b"), song("c"), song("b")];
+        assert_eq!(queue_place(&queue, 2, "b"), Some(2));
+        assert_eq!(queue_place(&queue, 2, "c"), Some(1));
+        assert_eq!(queue_place(&queue, 0, "a"), None);
     }
 
     #[test]

@@ -309,6 +309,10 @@ pub struct TextEngine {
     system_ready: Option<Box<dyn FnOnce() + Send>>,
     system_requested: bool,
     added_fonts: Vec<PendingFont>,
+    /// Incremented whenever loaded fonts, locale, or DPI change so callers can invalidate width caches.
+    font_revision: u64,
+    /// Cached installed-font family fallback for characters that shaped as `.notdef`.
+    char_fallback: HashMap<char, Option<String>>,
 }
 
 enum PendingFont {
@@ -402,6 +406,8 @@ impl TextEngine {
             system_ready: None,
             system_requested: false,
             added_fonts: Vec::new(),
+            font_revision: 0,
+            char_fallback: HashMap::new(),
         }
     }
 
@@ -460,6 +466,8 @@ impl TextEngine {
         let locale = self.fonts.locale().to_owned();
         self.fonts = FontSystem::new_with_locale_and_db(locale, db);
         self.layouts.clear();
+        self.char_fallback.clear();
+        self.font_revision = self.font_revision.wrapping_add(1);
     }
 
     /// Integrates background-loaded system fonts once ready. Returns `true` if layouts were invalidated.
@@ -486,6 +494,8 @@ impl TextEngine {
             let (_, db) = std::mem::replace(&mut self.fonts, empty).into_locale_and_db();
             self.fonts = FontSystem::new_with_locale_and_db(locale.into(), db);
             self.layouts.clear();
+            self.char_fallback.clear();
+            self.font_revision = self.font_revision.wrapping_add(1);
         }
     }
 
@@ -496,6 +506,8 @@ impl TextEngine {
         }
         self.fonts.db_mut().load_font_data(bytes);
         self.layouts.clear();
+        self.char_fallback.clear();
+        self.font_revision = self.font_revision.wrapping_add(1);
     }
 
     /// Queues a companion font to be loaded alongside the deferred system font database
@@ -525,6 +537,11 @@ impl TextEngine {
         self.retention = keep.as_secs_f64();
     }
 
+    /// Monotonically increasing revision bumped whenever fonts, locale, or scale change.
+    pub fn font_revision(&self) -> u64 {
+        self.font_revision
+    }
+
     /// Number of laid out texts in the cache.
     pub fn cached_layouts(&self) -> usize {
         self.layouts.len()
@@ -545,6 +562,8 @@ impl TextEngine {
         if ppp != self.ppp {
             self.ppp = ppp;
             self.layouts.clear();
+            self.char_fallback.clear();
+            self.font_revision = self.font_revision.wrapping_add(1);
             self.full = true;
         }
         if self.full {
@@ -552,6 +571,7 @@ impl TextEngine {
             // during this frame.
             self.full = false;
             self.atlas.clear();
+            self.swash = SwashCache::new();
             self.shelf = Shelf::new(self.atlas_size);
             self.sprite_shelf = Shelf::new(SPRITE_ATLAS_SIZE);
             self.uploads.clear();
@@ -561,8 +581,11 @@ impl TextEngine {
             let (f, now, keep) = (self.frame, self.time, self.retention);
             // A budget keeps text that changes all the time, such as a clock,
             // from filling memory while the time limit has not passed.
-            let keep = if self.layouts.len() > 20_000 { 0.0 } else { keep };
+            let keep = if self.layouts.len() > 4_096 { 0.0 } else { keep };
             self.layouts.retain(|_, v| f - v.1 < 240 || now - v.2 < keep);
+            if self.layouts.capacity() > 8_192 && self.layouts.len() < 2_048 {
+                self.layouts.shrink_to_fit();
+            }
         }
     }
 
@@ -636,11 +659,42 @@ impl TextEngine {
         b.set_size(st.wrap.map(|w| w * ppp), None);
         b.set_text(text, &attrs, Shaping::Advanced, align);
         if !text.is_ascii() {
-            if place_missing(b, &mut self.fonts, &attrs, &family, &companion) {
+            if place_missing(b, &mut self.fonts, &attrs, &family, &companion, None) {
                 need_system = true;
             }
         }
         b.shape_until_scroll(&mut self.fonts, false);
+        if !text.is_ascii() && self.system_requested && self.pending_system.is_none() {
+            let mut missing_chars: Vec<char> = Vec::new();
+            for run in b.layout_runs() {
+                if let Some(line) = b.lines.get(run.line_i) {
+                    let lt = line.text();
+                    for g in run.glyphs {
+                        if g.glyph_id == 0 {
+                            if let Some(c) = lt.get(g.start..).and_then(|s| s.chars().next()) {
+                                if !c.is_ascii() && !missing_chars.contains(&c) {
+                                    missing_chars.push(c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !missing_chars.is_empty() {
+                let mut overrides = HashMap::new();
+                for c in missing_chars {
+                    if let Some(fam) = self.find_char_fallback(c) {
+                        overrides.insert(c, fam);
+                    }
+                }
+                if !overrides.is_empty() {
+                    let b = &mut self.buffer;
+                    place_missing(b, &mut self.fonts, &attrs, &family, &companion, Some(&overrides));
+                    b.shape_until_scroll(&mut self.fonts, false);
+                }
+            }
+        }
+        let b = &mut self.buffer;
 
         // Byte offset of each source line in the full text.
         let mut line_start = vec![0usize];
@@ -709,6 +763,47 @@ impl TextEngine {
             self.request_system_fonts();
         }
         TextLayout { size: vec2(width, height), font_size: st.size, glyphs, lines }
+    }
+
+    /// Finds a curated symbol/emoji/math font family that contains a glyph for `c`, cached across layouts.
+    /// Restricting the probe to known fallback families avoids loading hundreds of system fonts at startup.
+    fn find_char_fallback(&mut self, c: char) -> Option<String> {
+        const SYMBOL_FALLBACKS: &[&str] = &[
+            "Segoe UI Emoji",
+            "Segoe UI Symbol",
+            "Cambria Math",
+            "Segoe UI Historic",
+            "Apple Color Emoji",
+            "Apple Symbols",
+            "Noto Color Emoji",
+            "Noto Sans Symbols",
+            "Noto Sans Symbols 2",
+            "Noto Sans Math",
+        ];
+        if let Some(cached) = self.char_fallback.get(&c) {
+            return cached.clone();
+        }
+        let mut found = None;
+        for &fam in SYMBOL_FALLBACKS {
+            let candidate = self
+                .fonts
+                .db()
+                .query(&fontdb::Query {
+                    families: &[Family::Name(fam)],
+                    ..Default::default()
+                })
+                .and_then(|id| Some((id, CtWeight(self.fonts.db().face(id)?.weight.0))));
+            if let Some((id, weight)) = candidate {
+                if let Some(font) = self.fonts.get_font(id, weight) {
+                    if font.as_swash().charmap().map(c) != 0 {
+                        found = Some(fam.to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        self.char_fallback.insert(c, found.clone());
+        found
     }
 
     /// Rasterize (or fetch) a glyph drawn at pixel position `pos`. Returns the
@@ -828,7 +923,14 @@ impl TextEngine {
 /// Chooses the font of the characters that `family` lacks, before cosmic-text does. It only takes
 /// a font of exactly the weight asked for. Few have a medium one, so on Windows medium Cyrillic
 /// came from Yu Gothic, where each letter is as wide as a Japanese character.
-fn place_missing(b: &mut Buffer, fonts: &mut FontSystem, attrs: &Attrs, family: &str, companion: &str) -> bool {
+fn place_missing(
+    b: &mut Buffer,
+    fonts: &mut FontSystem,
+    attrs: &Attrs,
+    family: &str,
+    companion: &str,
+    overrides: Option<&HashMap<char, String>>,
+) -> bool {
     let face = |fonts: &FontSystem, family: &str, weight: CtWeight| {
         let families = &[Family::Name(family)];
         let id = fonts.db().query(&fontdb::Query { families, weight, ..Default::default() })?;
@@ -856,7 +958,15 @@ fn place_missing(b: &mut Buffer, fonts: &mut FontSystem, attrs: &Attrs, family: 
         let mut list = AttrsList::new(attrs);
         // By grapheme, so that marks stay in the font of their letter.
         for (at, g) in line.text().grapheme_indices(true) {
-            let Some(c) = g.chars().next().filter(|c| !c.is_ascii() && !has(&own, *c)) else { continue };
+            let Some(c) = g.chars().next().filter(|c| !c.is_ascii()) else { continue };
+            if let Some(fam) = overrides.and_then(|m| m.get(&c)) {
+                let over = attrs.clone().family(Family::Name(fam));
+                list.add_span(at..at + g.len(), &over);
+                continue;
+            }
+            if has(&own, c) {
+                continue;
+            }
             let by_companion = companion_font.as_ref().is_some_and(|f| has(f, c));
             if !by_companion {
                 needs_system = true;
@@ -1020,5 +1130,29 @@ mod tests {
         t.begin_frame(1.0, 2.0);
         t.trim_idle();
         assert_eq!(t.cached_layouts(), 0);
+    }
+
+    #[test]
+    fn font_revision_bumps_and_notdef_fallback_finds_installed_symbols() {
+        let mut t = TextEngine::new();
+        let rev0 = t.font_revision();
+        t.set_locale("ja-JP");
+        assert!(t.font_revision() > rev0);
+        let rev1 = t.font_revision();
+        t.begin_frame(1.5, 0.1);
+        assert!(t.font_revision() > rev1);
+
+        // If any installed font contains a symbol, shaping must not leave it as .notdef (glyph 0).
+        for ch in ['⋆', '♡', '✩', '𝜗', '🫧'] {
+            let s = ch.to_string();
+            let layout = t.layout(&s, &TextStyle::new(14.0));
+            if t.find_char_fallback(ch).is_some() {
+                assert!(
+                    !layout.glyphs.is_empty() && layout.glyphs.iter().all(|g| g.glyph != 0),
+                    "symbol {ch:?} (U+{:04X}) shaped as .notdef despite installed fallback",
+                    ch as u32
+                );
+            }
+        }
     }
 }

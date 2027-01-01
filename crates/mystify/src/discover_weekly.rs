@@ -204,7 +204,7 @@ impl Desk {
     }
 
     pub fn weekly_rows_changed(&mut self, uri: &str) {
-        self.v.list_order = None;
+        self.v.invalidate_list_caches();
         if self.route.uri() == uri {
             self.v.selected_tracks.clear();
             self.v.selection_uri.clear();

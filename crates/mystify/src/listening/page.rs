@@ -808,19 +808,21 @@ impl Desk {
         let active_day = self.v.listening.page.day;
 
         // Filter & summary card.
-        let card_h = if active_day.is_some() { 138. } else { 96. };
+        let search_h = ui.ctx.theme.control_height;
+        let card_h = 24. + search_h + 8. + 30. + if active_day.is_some() { 8. + 36. } else { 0. };
         let card_rect = row(ui, card_h);
         card_frame(ui, card_rect, 14.);
         let inner = card_rect.shrink(12.);
         let hint = tr("Find a song, artist or source");
         let mut changed = false;
         ui.in_rect("history-filter-card", inner, |ui| {
+            ui.spacing = 0.;
             let log = &mut self.v.listening;
             let r = ui.add(TextEdit::new(&mut log.page.search).search().hint(hint).width(inner.width()));
             self.v.editing |= r.focused;
             ui.ctx.access_label(r.id, hint);
             changed |= r.changed();
-            ui.space(6.);
+            ui.space(8.);
             let row_rect = row(ui, 30.);
             let mut x = 0.;
             for (f, label) in [
@@ -856,7 +858,7 @@ impl Desk {
                 right(ui, sub(row_rect, x, 0., row_rect.width() - x, 28.), &summary_text, 12.5, Weight::Medium, muted_color());
             }
             if let Some(day) = log.page.day {
-                ui.space(6.);
+                ui.space(8.);
                 let day_label = format!("{} · {}", tr("Day"), date(day));
                 if action(ui, &day_label, Icon::Close, false) {
                     log.page.day = None;

@@ -177,6 +177,14 @@ Mystify.theme.set({ accent: "#3df5c4", buttonRadius: "8px" });
 Mystify.theme.reset();
 ```
 
+For the full-art picture disc, use the native theme option from an extension:
+
+```js
+Mystify.theme.set({ playerCover: "picture-disc" });
+```
+
+The artwork turns while playing, pauses with playback, and respects reduced-motion settings. The existing square and black record styles remain available.
+
 Color helpers: `theme.readable(color, bg, minContrast)`, `theme.shade(color, lightness, maxSat)`, `theme.mix(a, b, t)`, `theme.hsl(hue, sat, light)`, `theme.contrast(a, b)`.
 
 ### 7. Storage, networking & standard globals

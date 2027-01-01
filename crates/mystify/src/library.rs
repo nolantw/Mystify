@@ -564,6 +564,72 @@ fn filter<'a>(
     out
 }
 
+fn scan_track_cols(tracks: &[Track], playback: Option<&[usize]>, page_collab: bool, liked_page: bool) -> (bool, bool, bool, bool) {
+    let mut has_album = false;
+    let mut has_plays = false;
+    let mut is_collaborative = page_collab;
+    let mut has_added = liked_page || page_collab;
+    let mut first_adder: Option<&str> = None;
+    let n = playback.map_or(tracks.len(), |o| o.len().min(tracks.len()));
+    for i in 0..n {
+        let idx = match playback {
+            Some(order) => order[i],
+            None => i,
+        };
+        let Some(t) = tracks.get(idx) else { break };
+        if !has_album && t.album.as_ref().is_some_and(|a| !a.name.is_empty()) {
+            has_album = true;
+        }
+        if !has_plays && t.playcount.is_some() {
+            has_plays = true;
+        }
+        if !has_added && !t.added_at.is_empty() {
+            has_added = true;
+        }
+        if !is_collaborative {
+            if let Some(ab) = t.added_by.as_ref() {
+                let key = if !ab.uri.is_empty() { ab.uri.as_str() } else { ab.name.as_str() };
+                if !key.is_empty() {
+                    match first_adder {
+                        None => first_adder = Some(key),
+                        Some(first) if first != key => {
+                            is_collaborative = true;
+                            has_added = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if has_album && has_plays && is_collaborative && has_added {
+            break;
+        }
+    }
+    (has_album, has_plays, is_collaborative, has_added)
+}
+
+fn cached_subset_order(
+    slots: &mut [Option<(usize, usize, usize, usize, std::rc::Rc<Vec<usize>>)>; 2],
+    slot: usize,
+    full: &[usize],
+    subset: Option<&[usize]>,
+) -> Option<std::rc::Rc<Vec<usize>>> {
+    let sub = subset?;
+    if std::ptr::eq(sub, full) {
+        return None;
+    }
+    let key = (full.as_ptr() as usize, full.len(), sub.as_ptr() as usize, sub.len());
+    if let Some((fp, fl, sp, sl, cached)) = &slots[slot] {
+        if (*fp, *fl, *sp, *sl) == key {
+            return Some(cached.clone());
+        }
+    }
+    let owned = sorted_subset(full, Some(sub)).into_owned();
+    let rc = std::rc::Rc::new(owned);
+    slots[slot] = Some((key.0, key.1, key.2, key.3, rc.clone()));
+    Some(rc)
+}
+
 impl Desk {
     /// What the column and the library page show, or the `whole` library for the rail.
     pub fn found(&mut self, whole: bool) -> Option<Rc<Vec<LibraryItem>>> {
@@ -1405,7 +1471,7 @@ impl Desk {
             self.cover(ui, a, &i.art, i.kind == LibraryKind::Artist, item_icon(i))
         }
     }
-    /// The library folded to covers. Click or drag its edge to open it.
+    /// The library folded to covers. A button at the top, or a press on its edge, opens it again.
     pub fn rail(&mut self, ui: &mut Ui, history: bool) {
         let a = ui.available();
         let mut y = 12.;
@@ -1415,6 +1481,15 @@ impl Desk {
             y += 66.;
         } else {
             y += 38.;
+            let open = sub(a, a.width() * 0.5 - 22., y, 44., 32.);
+            let r = side_button(ui, "unfold", open, Icon::Sidebar, tr("Open library"));
+            if r.hovered {
+                beside(ui, r.id, open, tr("Open library"))
+            }
+            if r.clicked() {
+                self.fold_library(false)
+            }
+            y += 40.;
         }
         let home_on = matches!(self.route, Route::Home(_));
         let home = sub(a, a.width() * 0.5 - 22., y, 44., 32.);
@@ -1949,10 +2024,27 @@ impl Desk {
             .then(|| self.cached_list_order(list.tracks, sort, list.uri));
         // A table may show an artist, album, mood, or search subset of its backing tracks.
         // Keep that membership, and keep playback's full context separate from visible matches.
-        let display_order = sorted.as_ref().map(|full| sorted_subset(full, list.order));
-        let playback_order = sorted.as_ref().map(|full| sorted_subset(full, playback));
-        let list = Rows { order: display_order.as_deref().or(list.order), ..list };
-        let playback = playback_order.as_deref().or(playback);
+        let display_order = sorted.as_ref().and_then(|full| {
+            let sub = list.order?;
+            cached_subset_order(&mut self.v.subset_order_cache, 0, full, Some(sub))
+        });
+        let playback_order = sorted.as_ref().and_then(|full| {
+            let sub = playback?;
+            cached_subset_order(&mut self.v.subset_order_cache, 1, full, Some(sub))
+        });
+        let list = Rows {
+            order: display_order
+                .as_deref()
+                .map(Vec::as_slice)
+                .or_else(|| sorted.as_deref().map(Vec::as_slice).filter(|_| list.order.is_none()))
+                .or(list.order),
+            ..list
+        };
+        let playback = playback_order
+            .as_deref()
+            .map(Vec::as_slice)
+            .or_else(|| sorted.as_deref().map(Vec::as_slice).filter(|_| playback.is_none()))
+            .or(playback);
         if let Some(l) = list.own.filter(|_| !self.v.editing && self.v.menu.is_none()) {
             let rows = self.selected_rows(l);
             // The key above Return on a Mac.
@@ -1965,42 +2057,54 @@ impl Desk {
         let ts = list.tracks;
         let len = list.order.map_or(ts.len(), |o| o.len().min(ts.len()));
         // Artist likes share the backing collection, but only the matching songs inform the columns.
-        // Check the whole context so sorting sparse metadata cannot make its column disappear.
-        let context_tracks = || (0..ts.len()).map_while(|i| ts.get(match playback {
-            Some(order) => *order.get(i)?,
-            None => i,
-        }));
-        let has_album = !list.uri.starts_with("spotify:album:")
-            && context_tracks().any(|t| t.album.as_ref().is_some_and(|a| !a.name.is_empty()));
+        // Check the whole context once and cache by slice identity so scrolling stays O(visible).
+        let is_album = list.uri.starts_with("spotify:album:");
+        let page_collab = list.uri.starts_with("spotify:playlist:")
+            && self
+                .pages
+                .get(&Route::item(list.uri))
+                .is_some_and(|p| matches!(p.as_ref(), Page::List(l) if l.collaborative));
+        let pb_ptr = playback.map_or(0, |o| o.as_ptr() as usize);
+        let pb_len = playback.map_or(0, <[usize]>::len);
+        let (has_album_raw, has_plays_raw, is_collaborative, has_added) = match &self.v.track_cols_cache {
+            Some(c)
+                if c.tracks_ptr == ts.as_ptr() as usize
+                    && c.tracks_len == ts.len()
+                    && c.playback_ptr == pb_ptr
+                    && c.playback_len == pb_len
+                    && c.uri == list.uri
+                    && c.page_collab == page_collab =>
+            {
+                (c.has_album, c.has_plays, c.is_collaborative, c.has_added)
+            }
+            _ => {
+                let scanned = scan_track_cols(ts, playback, page_collab, liked_page);
+                self.v.track_cols_cache = Some(TrackColsCache {
+                    tracks_ptr: ts.as_ptr() as usize,
+                    tracks_len: ts.len(),
+                    playback_ptr: pb_ptr,
+                    playback_len: pb_len,
+                    uri: list.uri.to_owned(),
+                    page_collab,
+                    has_album: scanned.0,
+                    has_plays: scanned.1,
+                    is_collaborative: scanned.2,
+                    has_added: scanned.3,
+                });
+                scanned
+            }
+        };
+        let has_album = !is_album && has_album_raw;
         let mix = self.mixes(list.uri);
         if mix {
             self.want_tempos(list.uri, ts.len(), ts.iter().map(|t| t.uri.as_str()))
         }
-        let has_plays = !mix && context_tracks().any(|t| t.playcount.is_some());
+        let has_plays = !mix && has_plays_raw;
         let flat = css::spotify();
         if self.v.selecting && canonical_uri(list.uri) == self.v.selection_uri {
             self.track_selection_bar(ui, &list);
         }
         let choosing = self.v.selecting && canonical_uri(list.uri) == self.v.selection_uri;
-        let is_collaborative = list.uri.starts_with("spotify:playlist:")
-            && (self
-                .pages
-                .get(&Route::item(list.uri))
-                .is_some_and(|p| matches!(p.as_ref(), Page::List(l) if l.collaborative))
-                || {
-                    let mut adders: HashSet<&str> = HashSet::new();
-                    for t in context_tracks() {
-                        if let Some(ab) = t.added_by.as_ref() {
-                            let key = if !ab.uri.is_empty() { ab.uri.as_str() } else { ab.name.as_str() };
-                            if !key.is_empty() {
-                                adders.insert(key);
-                                if adders.len() > 1 { break; }
-                            }
-                        }
-                    }
-                    adders.len() > 1
-                });
-        let has_added = liked_page || is_collaborative || context_tracks().any(|t| !t.added_at.is_empty());
         let can_reorder = list.own.is_some()
             && self.playlist_sort_for(list.uri, liked_page).key == PlaylistSort::Custom
             && self.list_query().is_none();
@@ -2244,7 +2348,9 @@ impl Desk {
             let mid = |x: f32, w: f32| sub(b, x, 0., w, b.height());
             let id = ui.make_id(("row", list.limit, i, &t.uri));
             let source = list.own.and_then(|l| l.uids.get(src).filter(|x| !x.is_empty()).map(|x| (list.uri.to_owned(), x.clone())));
-            self.v.right_targets.push((b, Menu::track(t.clone(), source.clone())));
+            if ui.ctx.input.secondary_clicked && ui.ctx.input.pointer.is_some_and(|p| b.contains(p)) {
+                self.v.right_targets.push((b, Menu::track(t.clone(), source.clone())));
+            }
             let name = if t.title.is_empty() {
                 tr("Untitled")
             } else {
@@ -3848,5 +3954,97 @@ mod local_collection_index_tests {
         assert!(first.artists.is_empty());
         let second = LocalCollectionIndex::get_or_build(&mut slot, &[]);
         assert!(Rc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn perf_track_cols_scan_matches_hashset_and_caches() {
+        let mk = |i: usize, adder: Option<&str>| Track {
+            uri: format!("spotify:track:{i}"),
+            title: format!("Song {i}"),
+            added_by: adder.map(|a| AddedBy { uri: a.into(), name: a.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let single_adder: Vec<Track> = (0..5_000).map(|i| mk(i, Some("spotify:user:alice"))).collect();
+        let multi_adder: Vec<Track> = (0..5_000)
+            .map(|i| mk(i, Some(if i == 4_999 { "spotify:user:bob" } else { "spotify:user:alice" })))
+            .collect();
+
+        // Single adder must NOT be detected as collaborative; 2 distinct adders MUST be.
+        assert_eq!(scan_track_cols(&single_adder, None, false, false), (false, false, false, false));
+        assert_eq!(scan_track_cols(&multi_adder, None, false, false), (false, false, true, true));
+
+        // Compare uncached HashSet scan vs cached TrackColsCache lookup over 60 frames.
+        let t0 = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..60 {
+            let mut adders: HashSet<&str> = HashSet::new();
+            for t in &single_adder {
+                if let Some(ab) = t.added_by.as_ref() {
+                    let key = if !ab.uri.is_empty() { ab.uri.as_str() } else { ab.name.as_str() };
+                    if !key.is_empty() {
+                        adders.insert(key);
+                        if adders.len() > 1 { break; }
+                    }
+                }
+            }
+            let has_album = single_adder.iter().any(|t| t.album.as_ref().is_some_and(|a| !a.name.is_empty()));
+            let has_plays = single_adder.iter().any(|t| t.playcount.is_some());
+            let has_added = adders.len() > 1 || single_adder.iter().any(|t| !t.added_at.is_empty());
+            sink += (has_album as usize) + (has_plays as usize) + (has_added as usize);
+        }
+        let naive_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut cache: Option<TrackColsCache> = None;
+        for _ in 0..60 {
+            let cols = match &cache {
+                Some(c)
+                    if c.tracks_ptr == single_adder.as_ptr() as usize
+                        && c.tracks_len == single_adder.len()
+                        && c.playback_ptr == 0
+                        && c.playback_len == 0
+                        && c.uri == "spotify:playlist:bench"
+                        && !c.page_collab =>
+                {
+                    (c.has_album, c.has_plays, c.is_collaborative, c.has_added)
+                }
+                _ => {
+                    let scanned = scan_track_cols(&single_adder, None, false, false);
+                    cache = Some(TrackColsCache {
+                        tracks_ptr: single_adder.as_ptr() as usize,
+                        tracks_len: single_adder.len(),
+                        playback_ptr: 0,
+                        playback_len: 0,
+                        uri: "spotify:playlist:bench".into(),
+                        page_collab: false,
+                        has_album: scanned.0,
+                        has_plays: scanned.1,
+                        is_collaborative: scanned.2,
+                        has_added: scanned.3,
+                    });
+                    scanned
+                }
+            };
+            sink += (cols.0 as usize) + (cols.1 as usize) + (cols.3 as usize);
+        }
+        let cached_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!("PERF track_cols 5000x60: naive={naive_ms:.2}ms cached={cached_ms:.4}ms speedup={:.1}x (sink={sink})", naive_ms / cached_ms.max(0.0001));
+
+        // Compare cached_subset_order vs uncached sorted_subset over 60 frames.
+        let full: Vec<usize> = (0..5_000).rev().collect();
+        let sub: Vec<usize> = (0..2_500).map(|i| i * 2).collect();
+        let t2 = Instant::now();
+        let mut sub_sink = 0usize;
+        for _ in 0..60 {
+            sub_sink += sorted_subset(&full, Some(&sub)).len();
+        }
+        let sub_naive_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let t3 = Instant::now();
+        let mut slots: [Option<(usize, usize, usize, usize, Rc<Vec<usize>>)>; 2] = [None, None];
+        for _ in 0..60 {
+            sub_sink += cached_subset_order(&mut slots, 0, &full, Some(&sub)).unwrap().len();
+        }
+        let sub_opt_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        println!("PERF sorted_subset 5000->2500 x60: naive={sub_naive_ms:.2}ms cached={sub_opt_ms:.4}ms speedup={:.1}x (sink={sub_sink})", sub_naive_ms / sub_opt_ms.max(0.0001));
     }
 }

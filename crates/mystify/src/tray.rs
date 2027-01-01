@@ -48,6 +48,12 @@ pub fn song(song: Option<(&str, Option<objc2::rc::Retained<objc2_app_kit::NSImag
     imp::song(song)
 }
 
+/// Keeps the icon in the menu bar as wide as it is while a card hangs from it.
+#[cfg(target_os = "macos")]
+pub fn hold_width(hold: bool) {
+    imp::hold_width(hold)
+}
+
 /// Whether macOS shows no icon because the menu bar is full.
 #[cfg(target_os = "macos")]
 pub fn crowded_out() -> bool {
@@ -801,6 +807,18 @@ mod imp {
         })
     }
 
+    /// Keeps the icon as wide as it is now, or lets it follow the name of the song again.
+    pub fn hold_width(hold: bool) {
+        TRAY.with(|cell| {
+            let tray = cell.borrow();
+            let Some(tray) = tray.as_ref() else { return };
+            let width = tray.item.button(tray.delegate.mtm()).filter(|_| hold).map_or(NSVariableStatusItemLength, |b| b.frame().size.width);
+            if tray.item.length() != width {
+                tray.item.setLength(width)
+            }
+        })
+    }
+
     pub fn song(song: Option<(&str, Option<Retained<NSImage>>)>) {
         TRAY.with(|cell| {
             let tray = cell.borrow();
@@ -1153,6 +1171,7 @@ mod imp {
         if icon.0.is_null() {
             icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON::default()) };
         }
+        crate::instance::mark(hwnd);
         HWND_RAW.store(hwnd.0 as isize, Ordering::Relaxed);
         HICON_RAW.store(icon.0 as isize, Ordering::Relaxed);
         BUTTON_CREATED.store(thumbnail::register(), Ordering::Relaxed);

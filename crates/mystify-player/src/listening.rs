@@ -719,7 +719,7 @@ impl Engine {
             repeat: q.repeat,
             auto_advance: q.auto_advance,
             manual: q.listening.manual,
-            up_next: std::mem::take(&mut q.up_next),
+            up_next: if q.keep_queue { Vec::new() } else { std::mem::take(&mut q.up_next) },
             autoplay: std::mem::take(&mut q.autoplay_tracks),
             autoplay_next: q.autoplay_next,
             autoplay_current: q.autoplay_current,
@@ -756,7 +756,9 @@ impl Engine {
             .unwrap_or(0);
         q.repeat = saved.repeat;
         q.auto_advance = saved.auto_advance;
-        q.up_next = saved.up_next;
+        if !q.keep_queue {
+            q.up_next = saved.up_next;
+        }
         q.listening.manual = saved.manual;
         q.autoplay_tracks = saved.autoplay;
         q.autoplay_next = saved.autoplay_next;
@@ -1495,6 +1497,52 @@ mod tests {
 
         e.apply_meta_command(AddToQueue(gone.clone()));
         e.apply_meta_command(PlayNext(gone));
+        assert!(e.queue.up_next.is_empty());
+    }
+
+    #[test]
+    fn keep_queue_survives_playlist_switch_and_session_restore() {
+        let (mut e, _) = engine();
+        e.apply_meta_command(SetKeepQueue(true));
+        e.apply_meta_command(PlayContext {
+            label: "Playlist A".into(),
+            uri: "spotify:playlist:a".into(),
+            tracks: vec![track("a1"), track("a2")],
+            start: 0,
+        });
+        e.state.now_playing = e.queue.current_track();
+        e.apply_meta_command(AddToQueue(track("q1")));
+        e.apply_meta_command(AddToQueue(track("q2")));
+        assert_eq!(e.queue.up_next.len(), 2);
+
+        // Switching to another playlist invokes leave_context() + set_context().
+        e.apply_meta_command(PlayContext {
+            label: "Playlist B".into(),
+            uri: "spotify:playlist:b".into(),
+            tracks: vec![track("b1"), track("b2")],
+            start: 0,
+        });
+        let uris: Vec<&str> = e.queue.up_next.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, vec!["spotify:track:q1", "spotify:track:q2"]);
+
+        // Playing a single track or resuming a saved session must also preserve up_next.
+        e.state.now_playing = e.queue.current_track();
+        e.apply_meta_command(PlayTrack(track("single")));
+        let uris: Vec<&str> = e.queue.up_next.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, vec!["spotify:track:q1", "spotify:track:q2"]);
+
+        assert!(e.resume_session(0));
+        let uris: Vec<&str> = e.queue.up_next.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, vec!["spotify:track:q1", "spotify:track:q2"]);
+
+        // Turning Keep queue off restores the normal clear-on-switch behavior.
+        e.apply_meta_command(SetKeepQueue(false));
+        e.apply_meta_command(PlayContext {
+            label: "Playlist C".into(),
+            uri: "spotify:playlist:c".into(),
+            tracks: vec![track("c1")],
+            start: 0,
+        });
         assert!(e.queue.up_next.is_empty());
     }
 

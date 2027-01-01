@@ -485,6 +485,11 @@ impl Desk {
                         }
                         setting_hint(ui, tr("Move the pointer there for controls and lyrics."));
                     }
+                    if this.setting_switch(ui, tr("Show the widget on the desktop"), this.extra.desktop_widget) {
+                        this.extra.desktop_widget ^= true;
+                        this.save();
+                    }
+                    setting_hint(ui, tr("Drag it anywhere. It shows the song, lyrics, queue, and playlists while Mystify runs."));
                     if this.setting_switch(ui, tr("Show the song on the lock screen and screen saver"), this.extra.lock_screen) {
                         this.extra.lock_screen ^= true;
                         this.save();
@@ -772,6 +777,22 @@ impl Desk {
                     this.extra.canvas ^= true;
                     this.save()
                 }
+                if this.setting_switch(
+                    ui,
+                    tr("Hide BPM, key, and audio quality in player bar"),
+                    this.extra.hide_bar_meta,
+                ) {
+                    this.extra.hide_bar_meta ^= true;
+                    this.save();
+                }
+                if this.setting_switch(
+                    ui,
+                    tr("Compact top bar (move icons into profile menu)"),
+                    this.extra.compact_header_menu,
+                ) {
+                    this.extra.compact_header_menu ^= true;
+                    this.save();
+                }
                 let css_state = if this.extra.custom_css { tr("On") } else { tr("Off") };
                 if this.fold(ui, "custom-css", tr("Custom CSS"), css_state) {
                     this.fold_body(ui, |this, ui| {
@@ -904,7 +925,7 @@ impl Desk {
             tr("Lyrics"),
             tr("Size, highlighting, script options, and sync offset"),
             |this, ui| {
-                let b = this.setting(ui, tr("Text size"));
+                let b = this.setting(ui, tr("Side-panel text size"));
                 let lyric_sizes = [tr("Small"), tr("Normal"), tr("Large")];
                 if ui
                     .in_rect("text-size", b, |ui| {
@@ -918,7 +939,42 @@ impl Desk {
                     this.save();
                     ui.ctx.request_repaint();
                 }
-                setting_hint(ui, tr("Applies to lyrics in the side panel, full-screen player, and mini player. Use Zoom level under Appearance to resize the app."));
+                let b = this.setting(ui, tr("Full-screen text size"));
+                let mut stage_size = this.extra.effective_stage_lyric_size();
+                if ui
+                    .in_rect("stage-text-size", b, |ui| {
+                        ui.add(Segmented::new(&mut stage_size, &lyric_sizes).width(b.width()))
+                    })
+                    .changed()
+                {
+                    this.extra.stage_lyric_size = Some(stage_size);
+                    this.save();
+                    ui.ctx.request_repaint();
+                }
+                setting_hint(ui, tr("Set separate lyrics sizes for the side panel and full-screen player. Use Zoom level under Appearance to resize the app."));
+                let b = this.setting(ui, tr("Lyrics provider"));
+                let mut provider_idx = this.extra.lyrics_provider as usize;
+                let provider_labels = lyrics::LyricsProvider::ALL.map(|p| tr(p.label()));
+                if ui
+                    .in_rect("lyrics-provider", b, |ui| {
+                        ui.add(Segmented::new(&mut provider_idx, &provider_labels).width(b.width()))
+                    })
+                    .changed()
+                {
+                    this.extra.lyrics_provider = lyrics::LyricsProvider::ALL[provider_idx];
+                    lyrics::set_preferred_provider(this.extra.lyrics_provider);
+                    this.pages.retain(|r, _| !matches!(r, Route::Lyrics(_)));
+                    this.errors.retain(|r, _| !matches!(r, Route::Lyrics(_)));
+                    this.save();
+                    if let Some(uri) = this.audio.now_playing.as_ref().map(|t| t.uri.clone()) {
+                        this.reload(Route::Lyrics(uri));
+                    }
+                    ui.ctx.request_repaint();
+                }
+                setting_hint(
+                    ui,
+                    tr("Auto picks the highest-precision source (Spotify, LyricsPlus, lrc.red, LRCLIB). Choosing a provider tries it first and falls back automatically if unavailable."),
+                );
                 let b = this.setting(ui, tr("Highlight"));
                 let mut mode = this.extra.lyric_mode as usize;
                 let modes = LyricMode::ALL.map(|(_, label)| tr(label));
@@ -933,6 +989,20 @@ impl Desk {
                 if this.setting_switch(ui, tr("Japanese, Korean and Chinese in Latin letters"), this.extra.lyric_latin) {
                     this.extra.lyric_latin ^= true;
                     this.save()
+                }
+                if this.extra.lyric_latin {
+                    let b = this.setting(ui, tr("Romanization text size"));
+                    let mut latin_size = this.extra.lyric_latin_size.unwrap_or(1).min(2);
+                    if ui
+                        .in_rect("latin-text-size", b, |ui| {
+                            ui.add(Segmented::new(&mut latin_size, &lyric_sizes).width(b.width()))
+                        })
+                        .changed()
+                    {
+                        this.extra.lyric_latin_size = Some(latin_size);
+                        this.save();
+                        ui.ctx.request_repaint();
+                    }
                 }
                 if this.setting_switch(ui, tr("Show buttons below the lyrics"), !this.extra.hide_lyric_buttons) {
                     this.extra.hide_lyric_buttons ^= true;

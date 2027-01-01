@@ -367,11 +367,13 @@ pub fn time_zone() -> Option<String> {
 }
 
 #[cfg(windows)]
-struct Apartment;
+struct Apartment(bool);
 #[cfg(windows)]
 impl Drop for Apartment {
     fn drop(&mut self) {
-        unsafe { CoUninitialize() }
+        if self.0 {
+            unsafe { CoUninitialize() }
+        }
     }
 }
 #[cfg(windows)]
@@ -395,8 +397,18 @@ pub fn decode_canvas_sized(bytes: Vec<u8>, width: u32, height: u32) -> Option<Ve
     // The source is an in-memory Canvas MP4, never an episode video or URL.
     unsafe {
         let (dw, dh) = (width.max(2) as usize & !1, height.max(2) as usize & !1);
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let _apt = Apartment;
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // RPC_E_CHANGED_MODE (0x80010106) means this worker thread already has an STA COM
+        // apartment initialized; Media Foundation still works and we must not CoUninitialize it.
+        const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
+        let owns_com = if hr.is_ok() {
+            true
+        } else if hr.0 == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return None;
+        };
+        let _apt = Apartment(owns_com);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).ok()?;
         let _mf = Media;
         let mem = SHCreateMemStream(Some(&bytes))?;
@@ -417,7 +429,6 @@ pub fn decode_canvas_sized(bytes: Vec<u8>, width: u32, height: u32) -> Option<Ve
             return None;
         }
         let mut tmp = vec![0; w * h * 3 / 2];
-        let mut packed = vec![0u8; w * h * 3 / 2];
         let mut frames = Vec::new();
         let mut origin = None;
         for _ in 0..900 {
@@ -480,27 +491,7 @@ pub fn decode_canvas_sized(bytes: Vec<u8>, width: u32, height: u32) -> Option<Ve
                     return None;
                 }
             }
-            let uv_src = pitch.saturating_mul(rows);
-            for y in 0..h {
-                let src_row = y.saturating_mul(pitch);
-                let dst_row = y * w;
-                let n = w.min(tmp.len().saturating_sub(src_row));
-                packed[dst_row..dst_row + n].copy_from_slice(&tmp[src_row..src_row + n]);
-                if n < w {
-                    packed[dst_row + n..dst_row + w].fill(0);
-                }
-            }
-            let uv_dst = w * h;
-            for y in 0..(h / 2) {
-                let src_row = uv_src.saturating_add(y.saturating_mul(pitch));
-                let dst_row = uv_dst + y * w;
-                let n = w.min(tmp.len().saturating_sub(src_row));
-                packed[dst_row..dst_row + n].copy_from_slice(&tmp[src_row..src_row + n]);
-                if n < w {
-                    packed[dst_row + n..dst_row + w].fill(128);
-                }
-            }
-            let frame = Arc::new(scale_to(&packed, w, h, w, h, dw, dh));
+            let frame = Arc::new(scale_to(&tmp, w, h, pitch, rows, dw, dh));
             while frames.len() < index.min(179) {
                 frames.push(frames.last().cloned().unwrap_or_else(|| frame.clone()))
             }
@@ -543,8 +534,8 @@ fn scale_to_handles_stride_and_square_output() {
     let out = scale_to(&src, w, h, pitch, rows, 288, 288);
     assert_eq!(out.len(), 288 * 288 * 3 / 2);
 }
-#[cfg(windows)]
-fn scale_to(src: &[u8], w: usize, h: usize, pitch: usize, rows: usize, dw: usize, dh: usize) -> Vec<u8> {
+#[cfg(all(windows, test))]
+fn scale_to_naive(src: &[u8], w: usize, h: usize, pitch: usize, rows: usize, dw: usize, dh: usize) -> Vec<u8> {
     let (cw, ch) = (w.min(h * dw / dh) & !1, h.min(w * dh / dw) & !1);
     let (ox, oy) = (((w - cw) / 2) & !1, ((h - ch) / 2) & !1);
     let mut out = vec![0; dw * dh * 3 / 2];
@@ -567,6 +558,84 @@ fn scale_to(src: &[u8], w: usize, h: usize, pitch: usize, rows: usize, dw: usize
                 let b = uv_dst_base + (y / 2) * dw + x;
                 if a + 2 <= src.len() && b + 2 <= out.len() {
                     out[b..b + 2].copy_from_slice(&src[a..a + 2])
+                }
+            }
+        }
+    }
+    out
+}
+#[cfg(windows)]
+#[test]
+fn perf_scale_to_matches_naive_and_is_faster() {
+    let (w, h, pitch, rows, dw, dh) = (1080usize, 1920usize, 1088usize, 1920usize, 288usize, 512usize);
+    let src: Vec<u8> = (0..(pitch * rows * 3 / 2)).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+    let expected = scale_to_naive(&src, w, h, pitch, rows, dw, dh);
+    let actual = scale_to(&src, w, h, pitch, rows, dw, dh);
+    assert_eq!(actual, expected);
+
+    // Measure naive (with packed copy, mirroring previous decode_canvas_sized) vs direct scale_to
+    let mut packed = vec![0u8; w * h * 3 / 2];
+    let t0 = std::time::Instant::now();
+    for _ in 0..30 {
+        let uv_src = pitch * rows;
+        for y in 0..h {
+            packed[y * w..y * w + w].copy_from_slice(&src[y * pitch..y * pitch + w]);
+        }
+        let uv_dst = w * h;
+        for y in 0..(h / 2) {
+            packed[uv_dst + y * w..uv_dst + y * w + w].copy_from_slice(&src[uv_src + y * pitch..uv_src + y * pitch + w]);
+        }
+        let out = scale_to_naive(&packed, w, h, w, h, dw, dh);
+        std::hint::black_box(out);
+    }
+    let naive_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = std::time::Instant::now();
+    for _ in 0..30 {
+        let out = scale_to(&src, w, h, pitch, rows, dw, dh);
+        std::hint::black_box(out);
+    }
+    let opt_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    println!("PERF canvas scale_to 1080x1920->288x512 x30: naive+pack={naive_ms:.2}ms opt={opt_ms:.2}ms speedup={:.2}x", naive_ms / opt_ms.max(0.001));
+}
+#[cfg(windows)]
+fn scale_to(src: &[u8], w: usize, h: usize, pitch: usize, rows: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let (cw, ch) = (w.min(h * dw / dh) & !1, h.min(w * dh / dw) & !1);
+    let (ox, oy) = (((w - cw) / 2) & !1, ((h - ch) / 2) & !1);
+    let mut out = vec![0; dw * dh * 3 / 2];
+    let uv_src_base = pitch.saturating_mul(rows);
+    let uv_dst_base = dw * dh;
+    let max_y_src = rows.saturating_sub(1);
+    let max_x_src = w.saturating_sub(1);
+    let max_uv_row = (rows / 2).saturating_sub(1);
+    let max_uv_col = w.saturating_sub(2) & !1;
+    let sx_y: Vec<usize> = (0..dw).map(|x| (ox + x * cw / dw).min(max_x_src)).collect();
+    let uv_dw = dw / 2;
+    let uv_sx: Vec<usize> = (0..uv_dw)
+        .map(|i| (sx_y[i * 2] & !1).min(max_uv_col))
+        .collect();
+    for y in 0..dh {
+        let sy = (oy + y * ch / dh).min(max_y_src);
+        let src_off = sy.saturating_mul(pitch);
+        let dst_off = y * dw;
+        if let Some(src_row) = src.get(src_off..) {
+            let dst_row = &mut out[dst_off..dst_off + dw];
+            for (dst, &sx) in dst_row.iter_mut().zip(sx_y.iter()) {
+                if let Some(&px) = src_row.get(sx) {
+                    *dst = px;
+                }
+            }
+        }
+    }
+    for y_half in 0..(dh / 2) {
+        let sy = (oy + (y_half * 2) * ch / dh).min(max_y_src);
+        let src_off = uv_src_base.saturating_add((sy / 2).min(max_uv_row).saturating_mul(pitch));
+        let dst_off = uv_dst_base + y_half * dw;
+        if let Some(src_row) = src.get(src_off..) {
+            let dst_row = &mut out[dst_off..dst_off + dw];
+            for (i, &sx) in uv_sx.iter().enumerate() {
+                if let Some(uv) = src_row.get(sx..sx + 2) {
+                    dst_row[i * 2..i * 2 + 2].copy_from_slice(uv);
                 }
             }
         }

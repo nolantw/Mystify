@@ -19,7 +19,7 @@ pub(crate) fn account_key(user: &str) -> String {
 }
 
 /// Save the day and time as the listener saw them, even if they later change zones.
-fn local_time() -> (i64, u16) {
+pub(crate) fn local_time() -> (i64, u16) {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::SYSTEMTIME;
@@ -423,6 +423,96 @@ impl Listening {
 
     pub(crate) fn recent(&self) -> Vec<String> {
         self.plays.iter().rev().take(500).map(|p| p.uri.clone()).collect()
+    }
+
+    /// Read-only listening summary for the `Mystify.stats` extension API.
+    pub(crate) fn stats_json(&mut self, days: Option<u32>, limit: usize) -> serde_json::Value {
+        self.ensure_loaded();
+        let limit = limit.clamp(1, 50);
+        let cutoff = days.map(|d| local_time().0 - i64::from(d.saturating_sub(1)));
+        let mut total_plays: u64 = 0;
+        let mut total_skips: u64 = 0;
+        let mut total_ms: u64 = 0;
+        let mut track_counts: HashMap<&str, (u64, u64, &Play)> = HashMap::new();
+        let mut artist_counts: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut recent: Vec<serde_json::Value> = Vec::new();
+
+        for p in self.plays.iter().rev() {
+            if let Some(min_day) = cutoff {
+                if p.day < min_day {
+                    break;
+                }
+            }
+            if recent.len() < limit {
+                recent.push(serde_json::json!({
+                    "uri": p.uri,
+                    "title": p.title,
+                    "artists": p.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                    "heardMs": p.heard_ms,
+                    "durationMs": p.duration_ms,
+                    "skipped": p.skipped,
+                    "startedMs": p.started_ms,
+                    "source": p.source,
+                }));
+            }
+            total_ms = total_ms.saturating_add(p.heard_ms);
+            if p.skipped {
+                total_skips += 1;
+                continue;
+            }
+            total_plays += 1;
+            let entry = track_counts.entry(p.uri.as_str()).or_insert((0, 0, p));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(p.heard_ms);
+            for a in &p.artists {
+                if !a.name.is_empty() {
+                    let ae = artist_counts.entry(a.name.clone()).or_insert((0, 0));
+                    ae.0 += 1;
+                    ae.1 = ae.1.saturating_add(p.heard_ms);
+                }
+            }
+        }
+
+        let mut top_tracks: Vec<_> = track_counts.into_values().collect();
+        top_tracks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let top_tracks: Vec<serde_json::Value> = top_tracks
+            .into_iter()
+            .take(limit)
+            .map(|(plays, ms, p)| {
+                serde_json::json!({
+                    "uri": p.uri,
+                    "title": p.title,
+                    "artists": p.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+                    "plays": plays,
+                    "heardMs": ms,
+                })
+            })
+            .collect();
+
+        let mut top_artists: Vec<_> = artist_counts.into_iter().collect();
+        top_artists.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| b.1 .1.cmp(&a.1 .1)));
+        let top_artists: Vec<serde_json::Value> = top_artists
+            .into_iter()
+            .take(limit)
+            .map(|(name, (plays, ms))| {
+                serde_json::json!({
+                    "name": name,
+                    "plays": plays,
+                    "heardMs": ms,
+                })
+            })
+            .collect();
+
+        serde_json::json!({
+            "days": days,
+            "totalPlays": total_plays,
+            "totalSkips": total_skips,
+            "totalMs": total_ms,
+            "totalMinutes": total_ms / 60_000,
+            "topTracks": top_tracks,
+            "topArtists": top_artists,
+            "recent": recent,
+        })
     }
 }
 

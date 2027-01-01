@@ -450,26 +450,28 @@ impl Desk {
             let right_of_search = x + 56. + field;
             let mut x = w - 44.;
             self.me(ui, sub(a, x, 16., 32., 32.));
-            x -= 40.;
-            if icon(
-                ui,
-                "friends-toggle",
-                sub(a, x, 14., 36., 36.),
-                Icon::User,
-                tr("Listening activity"),
-                self.v.pane == Pane::Friends,
-            ) {
-                self.flip(Pane::Friends)
-            }
-            for (i, label, route, on) in [
-                (Icon::Layers, "Extensions", Route::extensions(), matches!(self.route, Route::Extensions(_))),
-                (Icon::Sparkles, "What's New", Route::Releases, self.route == Route::Releases),
-                (Icon::Folder, "Local files", Route::Files, self.route == Route::Files),
-                (Icon::Clock, "History", Route::Listening, self.route == Route::Listening),
-            ] {
+            if !self.extra.compact_header_menu {
                 x -= 40.;
-                if icon(ui, label, sub(a, x, 14., 36., 36.), i, tr(label), on) {
-                    self.visit(route)
+                if icon(
+                    ui,
+                    "friends-toggle",
+                    sub(a, x, 14., 36., 36.),
+                    Icon::User,
+                    tr("Listening activity"),
+                    self.v.pane == Pane::Friends,
+                ) {
+                    self.flip(Pane::Friends)
+                }
+                for (i, label, route, on) in [
+                    (Icon::Layers, "Extensions", Route::extensions(), matches!(self.route, Route::Extensions(_))),
+                    (Icon::Sparkles, "What's New", Route::Releases, self.route == Route::Releases),
+                    (Icon::Folder, "Local files", Route::Files, self.route == Route::Files),
+                    (Icon::Clock, "History", Route::Listening, self.route == Route::Listening),
+                ] {
+                    x -= 40.;
+                    if icon(ui, label, sub(a, x, 14., 36., 36.), i, tr(label), on) {
+                        self.visit(route)
+                    }
                 }
             }
             x -= 42.;
@@ -560,6 +562,10 @@ impl Desk {
     }
     fn spotify_rail(&mut self, ui: &mut Ui) {
         let a = ui.available();
+        let b = sub(a, a.width() * 0.5 - 20., 12., 40., 40.);
+        if icon(ui, "unfold", b, Icon::Library, tr("Open library"), false) {
+            self.fold_library(false)
+        }
         let pin_tip = if self.extra.auto_hide_sidebar {
             tr("Pin sidebar")
         } else {
@@ -568,7 +574,7 @@ impl Desk {
         if icon(
             ui,
             "auto-hide-sidebar",
-            sub(a, a.width() * 0.5 - 17., 12., 34., 34.),
+            sub(a, a.width() * 0.5 - 17., 56., 34., 34.),
             Icon::Pin,
             pin_tip,
             self.extra.auto_hide_sidebar,
@@ -576,8 +582,8 @@ impl Desk {
             self.toggle_auto_hide_sidebar();
         }
         let shift = self.spotify_rail_download(ui, a);
-        let shift = shift + self.offline_rail_badge(ui, a, 50. + shift);
-        self.items(ui, Rect { min: vec2(a.left(), a.top() + 52. + shift), max: a.max }, true)
+        let shift = shift + self.offline_rail_badge(ui, a, 94. + shift);
+        self.items(ui, Rect { min: vec2(a.left(), a.top() + 96. + shift), max: a.max }, true)
     }
     fn lyrics_page(&mut self, ctx: &mut Context, a: Rect, song: &Track, shown: f32) {
         let color = self.v.dynamic_cover_color.unwrap_or_else(|| self.cover_color(Some((&song.art, song.color))));

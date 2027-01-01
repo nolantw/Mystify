@@ -30,6 +30,7 @@ pub struct ImportDraft {
 #[derive(Clone)]
 pub enum Menu {
     ShuffleStyle,
+    ProfileMenu,
     TrackColumns,
     Lyric {
         line: String,
@@ -119,6 +120,7 @@ impl Menu {
             Library(i) => format!("library:{}", i.uri),
             Details(u, ..) => format!("details:{u}"),
             ShuffleStyle => "shuffle-style".into(),
+            ProfileMenu => "profile-menu".into(),
             TrackColumns => "track-columns".into(),
             Lyric { .. } => "lyric".into(),
             Create => "create".into(),
@@ -343,6 +345,8 @@ enum Do {
     SelectTracks(String),
     EditProfile(String),
     CopyProfile(String),
+    ToggleFriends,
+    TogglePrivateSession,
     /// An item of an extension: its run and its id.
     Extension(u64, u64),
 }

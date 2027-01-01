@@ -172,6 +172,7 @@ fn remote_track_fallback(rt: &connect::RemoteTrackView, duration_ms: u64) -> Tra
 #[derive(Clone, Default)]
 struct SeekRun {
     song: String,
+    generation: u64,
     to: u64,
     /// Time of the last press, and of the last request.
     at: f64,
@@ -414,6 +415,7 @@ impl PreloadedDesk {
             cache: cache.clone(),
             net_online: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
+        lyrics::set_preferred_provider(extra.lyrics_provider);
         let manifest = OfflineManifest::default_path();
         // Load themes, offline manifest, and cached Home + Library pages concurrently so
         // frame 1 paints populated content immediately without a loading-spinner flash.
@@ -1448,7 +1450,7 @@ fn evict_page_map(
                 self.connect.seek(&id, ms);
             }
         } else {
-            self.player.seek_ms(ms);
+            self.player.seek_ms_guarded(self.local.playback_generation, ms);
         }
     }
     /// Seeks `by` milliseconds from here, or from the last target while presses follow each other:
@@ -1459,11 +1461,12 @@ fn evict_page_map(
         let Some(song) = self.audio.now_playing.as_ref().map(|t| &t.uri).filter(|_| duration > 0) else { return };
         let id = Id::new("seek-run");
         let mut run: SeekRun = ctx.take(id);
-        if run.song != *song || ctx.time - run.at > 2. {
+        let gen = self.audio.playback_generation;
+        if run.song != *song || run.generation != gen || ctx.time - run.at > 2. {
             if by == 0 {
                 return;
             }
-            run = SeekRun { song: song.clone(), to: self.audio.position_ms, at: ctx.time, sent: f64::NEG_INFINITY, waits: false }
+            run = SeekRun { song: song.clone(), generation: gen, to: self.audio.position_ms, at: ctx.time, sent: f64::NEG_INFINITY, waits: false }
         }
         if by != 0 {
             let played = if self.audio.is_playing() { ((ctx.time - run.at) * 1000.) as u64 } else { 0 };
@@ -1474,7 +1477,7 @@ fn evict_page_map(
         // Whatever else was pressed may move the song too.
         let over = by == 0 && (ctx.input.pressed || !ctx.input.keys.is_empty());
         // Another device takes one request after the other, and Spotify limits how many.
-        if run.waits && (over || self.remote_target().is_none() || ctx.time - run.sent >= 0.2) {
+        if run.waits && !self.local.audio_loading && (over || self.remote_target().is_none() || ctx.time - run.sent >= 0.2) {
             self.seek_active(run.to);
             run.sent = ctx.time;
             run.waits = false
@@ -1973,28 +1976,25 @@ fn evict_page_map(
                 .map(|t| self.saved(&t.uri));
             tray::thumbnail::liked(liked);
         }
-        let tip = match a.now_playing.as_ref().filter(|_| a.playing || a.paused) {
-            Some(t) => {
-                let artists = t.artist_names.trim();
-                if artists.is_empty() {
-                    format!("Mystify — {}", t.title)
-                } else {
-                    format!("Mystify — {} — {}", t.title, artists)
-                }
-            }
-            None => "Mystify".into(),
+        let (title, artists) = match a.now_playing.as_ref().filter(|_| a.playing || a.paused) {
+            Some(t) => (t.title.as_str(), t.artist_names.trim()),
+            None => ("", ""),
         };
         let playing = a.is_playing();
-        if self
-            .v
-            .last_tray
-            .as_ref()
-            .is_some_and(|(last_tip, last_playing)| last_tip == &tip && *last_playing == playing)
-        {
+        if self.v.last_tray.as_ref().is_some_and(|(lt, la, lp)| {
+            lt == title && la == artists && *lp == playing
+        }) {
             return;
         }
+        let tip = if title.is_empty() {
+            "Mystify".to_owned()
+        } else if artists.is_empty() {
+            format!("Mystify — {title}")
+        } else {
+            format!("Mystify — {title} — {artists}")
+        };
         tray::status(&tip, playing);
-        self.v.last_tray = Some((tip, playing));
+        self.v.last_tray = Some((title.to_owned(), artists.to_owned(), playing));
     }
     pub fn start(&mut self, label: &str, uri: &str, ts: &[Track], idx: usize) {
         if ts.is_empty() {
@@ -2361,7 +2361,17 @@ fn evict_page_map(
             ctx.request_repaint_after(Duration::from_millis(260));
         }
         if ctx.time > 0.5 {
-            self.v.snapshot_ready = true
+            self.v.snapshot_ready = true;
+            if !self.extra.new_year_2027_shown && !cfg!(any(test, feature = "lab")) {
+                if is_new_year_2027(listening::local_time().0) {
+                    self.extra.new_year_2027_shown = true;
+                    self.save();
+                    ctx.toast(
+                        Some(Icon::Sparkles),
+                        tr("Happy New Year 2027! Thanks for listening with Mystify."),
+                    );
+                }
+            }
         }
         self.start_late_jobs(ctx.time);
         if ctx.time - self.v.saved_at > 15. && self.local.is_playing() {

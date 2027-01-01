@@ -502,6 +502,44 @@ pub fn preview() {
         let png = unsafe { image.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }.expect("a PNG");
         std::fs::write(PathBuf::from(&path).with_extension(end), png.to_vec()).expect("a file")
     }
+    let item = |title: &str, by: &str| mystify_player::UpcomingItem {
+        source: mystify_player::UpcomingSource::UserQueue(0),
+        track: Track { uri: title.into(), title: title.into(), artist_names: by.into(), ..Default::default() },
+    };
+    let upcoming = [item("Paper Boats", "Harbour Lights"), item("The Longest Name of a Song There Ever Was", "Several Artists, and Others"), item("Tide", ""), item("Lanterns", "Vera Lund")];
+    let list = |n: usize| LibraryItem {
+        uri: format!("list{n}"),
+        name: ["Liked Songs", "Rain on the window", "Kitchen radio", "Past midnight", "No skips, no drops", "Loops"][n].into(),
+        kind: if n == 0 { LibraryKind::LikedSongs } else { LibraryKind::Playlist },
+        ..Default::default()
+    };
+    let library = LibraryV3 { items: (0..6).map(list).collect(), total_count: 6 };
+    LISTS.set(Lists { signed_in: true, upcoming: Arc::new(upcoming.into()), library: Some(Arc::new(Page::Library(library))) });
+    for (shape, open, end) in [
+        (Shape::Tall, false, "menu.png"),
+        (Shape::Tall, true, "menu-open.png"),
+        (Shape::Wide, false, "notch.png"),
+        (Shape::Wide, true, "notch-open.png"),
+        (Shape::Widget, false, "widget.png"),
+    ] {
+        OPENED.set([open; 2]);
+        let card = Card::new(mtm, shape);
+        let frame = card.view.frame();
+        let panel = overlay(mtm, frame);
+        card.view.setWantsLayer(true);
+        paint(&card.view, &NSColor::colorWithWhite_alpha(0.12, 1.));
+        panel.setContentView(Some(&card.view));
+        card.song(&now);
+        let image = card.view.bitmapImageRepForCachingDisplayInRect(card.view.bounds()).expect("a picture");
+        card.view.cacheDisplayInRect_toBitmapImageRep(card.view.bounds(), &image);
+        let png = unsafe { image.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }.expect("a PNG");
+        std::fs::write(PathBuf::from(&path).with_extension(end), png.to_vec()).expect("a file")
+    }
+    let island = Island::new(mtm, at(663., 950., 186., 32.));
+    assert!(!island.panel.isMovable(), "full screen apps would push it away");
+    place_widget(true);
+    assert!(WIDGET_CARD.with_borrow(|w| w.as_ref().is_some_and(|(p, _)| p.isMovable())), "the widget can be dragged");
+    place_widget(false);
     // The way from the news of macOS to the sheet and back. This one only says that a screen saver
     // ended, so nothing else on the Mac takes notice.
     drop(sheet);

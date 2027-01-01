@@ -985,9 +985,14 @@ async fn spotify_sidebar() {
     w.at(art);
     w.frames(40);
     w.save("sb-2-song-hover");
-    for name in ["Share", "Song options", "Close panel", "Open queue", "Show all"] {
+    for name in ["Share", "Song options", "Close panel", "Show all"] {
         assert!(w.find(name).is_some(), "{name} is missing");
     }
+    w.click("Lyrics preview");
+    w.wait().await;
+    assert!(w.desk().v.lyrics_open && w.desk().v.pane == Pane::Details, "all lyrics open beside the song");
+    w.desk().v.lyrics_open = false;
+    w.wait().await;
     w.events(&[E::Scroll(vec2(0., -2000.))]);
     w.wait().await;
     w.save("sb-3-song-end");
@@ -1029,6 +1034,19 @@ async fn spotify_sidebar() {
     w.wait().await;
     assert!(w.find("Recently played").is_none());
     w.save("sb-9-lyrics");
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
+async fn glass_details_preview_the_lyrics() {
+    let mut w = Walk::playing(NORMAL).await;
+    w.play("water", 1, 74_000, true).await;
+    w.desk().v.pane = Pane::Details;
+    w.wait().await;
+    w.save("gd-1-details");
+    w.click("Lyrics preview");
+    w.wait().await;
+    assert!(w.desk().v.lyrics_open && w.desk().v.pane == Pane::Details);
+    w.save("gd-2-lyrics");
 }
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs MYSTIFY_FIXTURE and a GPU"]
@@ -3201,6 +3219,33 @@ fn now_playing_regression_neutral_glass() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a GPU and isolated MYSTIFY_FIXTURE and app-data directories"]
+async fn gray_cover_keeps_the_window_gray() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    std::fs::create_dir_all(base.join("art")).unwrap();
+    image::GrayImage::from_fn(64, 64, |x, y| image::Luma([(x + y) as u8])).save(base.join("art/water.jpg")).unwrap();
+    let mut w = Walk::playing(NORMAL).await;
+    w.desk().extra.moving_background = true;
+    w.play("water", 1, 74_000, true).await;
+    // The page has a color of its own.
+    w.go(list("m_road")).await;
+    for expanded in [false, true] {
+        w.desk().v.expanded = expanded;
+        w.wait().await;
+        w.frames(60);
+        w.save(if expanded { "gray-2-player" } else { "gray-1-window" });
+        let (pixels, width) = (w.host.pixels(), w.size.0 as usize);
+        // Between the sidebar and the page, where nothing but the background is.
+        for y in (100..700).step_by(50) {
+            let n = (y * width + 328) * 4;
+            let px = &pixels[n..n + 3];
+            assert!(px[0].abs_diff(px[1]) <= 3 && px[1].abs_diff(px[2]) <= 3, "expanded {expanded}, y {y}: {px:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a GPU and isolated MYSTIFY_FIXTURE and app-data directories"]
 async fn folded_library_edge() {
     let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
     assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
@@ -3213,7 +3258,11 @@ async fn folded_library_edge() {
         w.desk().fold_library(true);
         w.wait().await;
         assert!(w.desk().v.rail);
-        assert!(w.node_anywhere("Open library").is_none());
+        w.click("Open library");
+        w.wait().await;
+        assert!(!w.desk().v.rail, "{skin:?} button");
+        w.desk().fold_library(true);
+        w.wait().await;
         assert!(w.find("Library width").is_some());
         w.pull(160.).await;
         assert!(!w.desk().v.rail, "{skin:?} drag");
@@ -3223,4 +3272,106 @@ async fn folded_library_edge() {
         w.wait().await;
         assert!(!w.desk().v.rail, "{skin:?} click");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated fixture and GPU"]
+async fn picture_disc_playbar() {
+    let base = PathBuf::from(std::env::var_os("MYSTIFY_FIXTURE").expect("fixture directory"));
+    assert!(base.is_absolute() && user_data::data_dir().starts_with(&base));
+    assert_eq!(std::env::var("SPOTIFY_ACCESS_TOKEN").unwrap(), "fixture");
+    struct Bar(Desk, f32);
+    impl App for Bar {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            let screen = ctx.screen; ctx.background().fill(screen, 0., Color::hex(0x202934));
+            let a = rect(8., 8., self.1, if self.1 < playback::COMPACT_BAR { 104. } else { 76. });
+            Panel::new("bar", a).padding(0.).show(ctx, |ui| self.0.player_bar(ui, a, self.1 < playback::COMPACT_BAR));
+        }
+    }
+    css::set_skin(Skin::Glass);
+    let vars = std::collections::BTreeMap::from([("player-cover".to_owned(), "picture-disc".to_owned())]);
+    css::set_active(css::from_vars(std::iter::once(&vars)));
+    let extra = Extras { skin: Some(Skin::Glass), language: Some(i18n::Language::English), ..Default::default() };
+    let session = AuthSession::from_default().await.expect("fixture session");
+    let mut d = Desk::from_preloaded(session::PreloadedDesk::build(session, Some(extra)));
+    d.news = None;
+    d.look = Look::of(Skin::Glass);
+    d.v.restore = None;
+    d.jobs.user = "fixture".into();
+    let mut host = Headless::new(1060, 140, 1.).expect("graphics adapter");
+    host.ctx.set_accessibility(true);
+    host.ctx.theme.reduce_motion = false;
+    let art = ImageSet { sources: vec![ImageSource { url: "fixture:picture-disc".into(), width: Some(128), height: Some(128) }] };
+    let mut rgba = Vec::new();
+    for y in 0..128 {
+        for x in 0..128 {
+            rgba.extend_from_slice(match (x < 64, y < 64) {
+                (true, true) => &[230, 35, 45, 255],
+                (false, true) => &[35, 215, 45, 255],
+                (true, false) => &[30, 40, 235, 255],
+                (false, false) => &[240, 190, 35, 255],
+            });
+        }
+    }
+    d.art.insert_with(&mut host.ctx, "fixture:picture-disc".into(), Ok((128,128,rgba.clone(),0x334455,rgba)), true);
+    let t = Track { uri: "spotify:track:fixture-picture-disc".into(), title: "Picture Disc Test".into(), artist_names: "Synthetic Art".into(), duration_ms: 180_000, art, ..Default::default() };
+    d.audio = Arc::new(PlayerState { now_playing: Some(t), paused: true, playing: true, volume: 0., duration_ms: 180_000, ..Default::default() });
+    let mut bar = Bar(d, 1040.);
+    host.step(&mut bar, 0.05, &[E::Focus(true)]);
+    let find_cover = |h: &Headless| h.ctx.access_nodes().iter().find(|n| n.label == "Expand player").expect("cover hit target").rect;
+    let cover = find_cover(&host);
+    assert!((cover.width() - 68.).abs() < 0.1 && cover.height() == cover.width(), "full-height square hit target: {cover:?}");
+    let before = host.pixels();
+    let sample = |p: &[u8], x: usize, y: usize| -> [u8;4] { p[(y*1060+x)*4..(y*1060+x)*4+4].try_into().unwrap() };
+    let c = cover.center();
+    let x = (c.x + 11.) as usize;
+    let y = (c.y - 13.) as usize;
+    let green = sample(&before,x,y);
+    assert!(green[1] > green[0] + 70, "original top-right quadrant: {green:?}");
+    let outer = sample(&before, (c.x - 22.) as usize, (c.y - 13.) as usize);
+    assert!(outer[0] > 130 && outer[0] > outer[1] + 70, "artwork reaches outer grooves: {outer:?}");
+    let phase = |host:&mut Headless| host.ctx.get::<(f32,f64)>(Id::new("picture-disc")).0;
+    let start = phase(&mut host);
+    Arc::make_mut(&mut bar.0.audio).paused = false;
+    for _ in 0..9 { host.step(&mut bar, 0.05, &[]); }
+    let after = host.pixels();
+    let red = sample(&after,x,y);
+    assert!(red[0] > red[1] + 70, "rotation moves red artwork into top-right quadrant: {red:?}");
+    assert!((phase(&mut host) - start - 1.5705).abs() < 0.06, "approximately 33.3 rpm");
+    Arc::make_mut(&mut bar.0.audio).paused = true;
+    let pause = phase(&mut host);
+    host.step(&mut bar, 0.05, &[]);
+    assert_eq!(phase(&mut host),pause);
+    host.step(&mut bar, 0.05, &[]);
+    assert_eq!(phase(&mut host),pause);
+    Arc::make_mut(&mut bar.0.audio).paused = false;
+    host.ctx.theme.reduce_motion = true;
+    host.step(&mut bar, 0.05, &[]);
+    assert_eq!(phase(&mut host),pause);
+    host.ctx.theme.reduce_motion = false;
+    host.step(&mut bar, 0.05, &[E::Focus(false)]);
+    assert_eq!(phase(&mut host),pause);
+    host.step(&mut bar, 0.05, &[E::Focus(true)]);
+    assert!(phase(&mut host)>pause);
+    for width in [340., 400., 559., 560., 620., 739., 740., 1040.] {
+        bar.1 = width;
+        host.step(&mut bar,0.05,&[]);
+        let cover = find_cover(&host);
+        let target = if width < 560. { 48. } else if width < playback::COMPACT_BAR { 96. } else { 68. };
+        assert!((cover.width()-target).abs()<0.1,"cover width at {width}: {cover:?}");
+        let find = |s:&str| host.ctx.access_nodes().iter().find(|n| n.label==s).map(|n|n.rect).unwrap();
+        assert!(find("Volume").width() >= 32., "volume control at {width}");
+        for label in ["Lyrics","Queue","Devices","More controls"] { let _ = find(label); }
+    }
+    let png = image::RgbaImage::from_raw(1060,140,after).unwrap();
+    png.save(base.join("picture-disc-preview.png")).unwrap();
+    // The existing black record remains unchanged and uses the small label.
+    let vars = std::collections::BTreeMap::from([("player-cover".to_owned(), "record".to_owned())]);
+    css::set_active(css::from_vars(std::iter::once(&vars)));
+    host.step(&mut bar, 0.05,&[]);
+    assert!((find_cover(&host).width()-48.).abs()<0.1);
+    css::set_active(Default::default());
+    host.step(&mut bar, 0.05,&[]);
+    let stock = find_cover(&host);
+    assert!(stock.width() > 68., "disabled extension restores original full cover");
 }

@@ -53,6 +53,26 @@ impl Desk {
                     list.push(Entry::new(icon, label, Do::ShuffleMode(mode)).hint(hint));
                 }
             }
+            ProfileMenu => {
+                list.push(Entry::new(Icon::Gear, tr("Settings"), Do::Open(Route::Settings)));
+                list.push(
+                    Entry::new(Icon::User, tr("Listening activity"), Do::ToggleFriends)
+                        .divider(),
+                );
+                list.push(Entry::new(Icon::Layers, tr("Extensions"), Do::Open(Route::extensions())));
+                list.push(Entry::new(Icon::Sparkles, tr("What's New"), Do::Open(Route::Releases)));
+                list.push(Entry::new(Icon::Folder, tr("Local files"), Do::Open(Route::Files)));
+                list.push(Entry::new(Icon::Clock, tr("History"), Do::Open(Route::Listening)));
+                list.push(
+                    Entry::new(
+                        Icon::Eye,
+                        tr("Private session"),
+                        Do::TogglePrivateSession,
+                    )
+                    .hint(if self.extra.private_session { tr("On") } else { tr("Off") })
+                    .divider(),
+                );
+            }
             Lyric { line, full } => {
                 if !line.trim().is_empty() {
                     list.push(Entry::new(

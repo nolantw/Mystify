@@ -71,6 +71,7 @@ pub fn native_frame(w: &Window, enabled: bool) {
             let hwnd = HWND(raw.hwnd.get() as _);
             unsafe {
                 if enabled {
+                    let _ = RemoveWindowSubclass(hwnd, Some(whole_screen), WHOLE_SCREEN);
                     let _ = SetWindowSubclass(hwnd, Some(test_frame), 1, 0);
                     // Windows 11 DWM rounds the borderless window corners.
                     let corner: i32 = 2; // DWMWCP_ROUND
@@ -89,6 +90,7 @@ pub fn native_frame(w: &Window, enabled: bool) {
                     );
                 } else {
                     let _ = RemoveWindowSubclass(hwnd, Some(test_frame), 1);
+                    let _ = SetWindowSubclass(hwnd, Some(whole_screen), WHOLE_SCREEN, 0);
                     // True edge-to-edge fullscreen: disable Windows 11 rounded corners and 1px DWM border.
                     let corner: i32 = 1; // DWMWCP_DONOTROUND
                     let _ = DwmSetWindowAttribute(
@@ -289,6 +291,25 @@ unsafe fn fit_maximized_to_work_area(hwnd: HWND, hint: Option<&RECT>) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
+}
+
+/// 1 is `test_frame`, 2 the tray.
+#[cfg(windows)]
+const WHOLE_SCREEN: usize = 3;
+
+/// Full screen: the page fills the window. A maximized window stays one in full screen, and winit
+/// would keep its page off the taskbar, which leaves a black strip there.
+#[cfg(windows)]
+unsafe extern "system" fn whole_screen(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
+    // Only full screen has no caption style. On the way out winit brings it back before the size.
+    let bare = || GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == 0;
+    if msg == WM_NCCALCSIZE && wp.0 != 0 && bare() {
+        return LRESULT(0);
+    }
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(whole_screen), id);
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }
 
 #[cfg(windows)]

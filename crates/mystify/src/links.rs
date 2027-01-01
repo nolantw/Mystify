@@ -15,7 +15,13 @@ pub use imp::*;
 #[cfg(windows)]
 mod imp {
     use std::{io, path::Path, sync::Mutex};
-    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    use windows::{
+        core::{w, PCWSTR},
+        Win32::UI::{
+            Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
     use windows_registry::CURRENT_USER;
 
     const CLASS: &str = "Mystify.spotify";
@@ -44,8 +50,11 @@ mod imp {
         write("Software", &exe)?;
         changed();
         // Only the listener can choose the app, on this page.
-        std::process::Command::new("explorer.exe").arg("ms-settings:defaultapps?registeredAppUser=Mystify").spawn()?;
-        Ok(())
+        // Not through explorer.exe, which takes the "=" apart and opens Documents instead.
+        let page = w!("ms-settings:defaultapps?registeredAppUser=Mystify");
+        let opened = unsafe { ShellExecuteW(None, w!("open"), page, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        // Anything up to 32 is an error.
+        if opened.0 as isize > 32 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 
     pub fn clear_for(exe: &Path) -> io::Result<()> {

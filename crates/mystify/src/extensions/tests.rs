@@ -310,7 +310,7 @@ fn the_examples_work() {
     while !matches!(b.next(), Call::Seek { ms } if (9_500..=10_500).contains(&ms)) {}
     for (file, code) in EXAMPLES {
         let m = Meta::parse(file, code);
-        let expects_network = file == "animated-covers.js";
+        let expects_network = matches!(file, "animated-covers.js" | "cat-jam.js");
         assert_eq!(m.network, expects_network, "{file}");
         assert!(!m.description.is_empty() && m.name != file);
     }
@@ -651,4 +651,53 @@ fn a_theme_cannot_control_the_app() {
     assert_eq!(all.theme.as_ref().map(|f| f.file.as_str()), Some("theme-gallery-dynamic"));
     all.set_theme(theme("gallery:terminal").as_ref());
     assert!(all.theme.is_none(), "this one has no script");
+}
+#[test]
+fn spicetify_compat_analyzer_and_safe_spotify_get_allowlist() {
+    use super::spicetify::{analyze_spicetify_script, is_safe_spotify_get_path, CompatLevel};
+
+    let pure = "// NAME: Skip Short\nSpicetify.Player.addEventListener('songchange', () => Spicetify.Player.next());";
+    assert_eq!(analyze_spicetify_script(pure).level, CompatLevel::Compatible);
+
+    let dom = "// document.querySelector in comment is ignored\nconst el = document.querySelector('.main-view');";
+    let rep = analyze_spicetify_script(dom);
+    assert_eq!(rep.level, CompatLevel::WebDomOnly);
+    assert!(!rep.reasons.is_empty());
+
+    let comment_only = "// document.querySelector('.ignored')\nSpicetify.showNotification('ok');";
+    assert_eq!(analyze_spicetify_script(comment_only).level, CompatLevel::Compatible);
+
+    let partial = "Spicetify.CosmosAsync.post('sp://playlist/v2/x', {});";
+    assert_eq!(analyze_spicetify_script(partial).level, CompatLevel::Partial);
+
+    // Safe read-only endpoints allowed:
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/top/tracks?time_range=short_term&limit=20").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/top/artists").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/player/recently-played?limit=10").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/tracks/4cOdK2wGLETKBW3PvgPWqT").is_some());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/playlists/37i9dQZF1DXcBWIGoYBM5M").is_some());
+
+    // Private account / write / traversal endpoints rejected:
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me").is_none());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/me/player").is_none());
+    assert!(is_safe_spotify_get_path("https://api.spotify.com/v1/tracks/../me").is_none());
+    assert!(is_safe_spotify_get_path("https://evil.example.com/v1/tracks/1").is_none());
+}
+#[test]
+fn cosmos_safe_get_stats_and_modal_html_stripping() {
+    let b = start("Spicetify.CosmosAsync.get('https://api.spotify.com/v1/me/top/tracks?limit=5').catch(() => {})");
+    assert!(matches!(
+        b.next(),
+        Call::SpotifyGet { url, .. } if url == "https://api.spotify.com/v1/me/top/tracks?limit=5"
+    ));
+
+    let b = start("Mystify.stats.getSummary({ days: 7, limit: 5 }).catch(() => {})");
+    assert!(matches!(
+        b.next(),
+        Call::Stats { days: Some(7), limit: Some(5), .. }
+    ));
+
+    let b = start("Spicetify.PopupModal.display({ title: 'Info', content: '<p>Hello <b>Mystify</b></p><br>&amp; friends' })");
+    let Call::Modal { text, .. } = b.next() else { panic!("expected modal") };
+    assert_eq!(text, "Hello Mystify\n\n& friends");
 }

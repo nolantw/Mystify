@@ -332,6 +332,7 @@ pub enum PlayerCommand {
     CastFinished { generation: u64 },
     Previous,
     SeekMs(u64),
+    SeekMsGuarded { generation: u64, ms: u64 },
     SetAbRepeat { generation: u64, action: AbRepeatAction },
     SetVolume(f32),
     SetEqualizer {
@@ -498,6 +499,10 @@ impl Player {
 
     pub fn seek_ms(&self, ms: u64) {
         self.send(PlayerCommand::SeekMs(ms));
+    }
+
+    pub fn seek_ms_guarded(&self, generation: u64, ms: u64) {
+        self.send(PlayerCommand::SeekMsGuarded { generation, ms });
     }
 
     pub fn set_volume(&self, volume: f32) {

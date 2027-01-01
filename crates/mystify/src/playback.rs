@@ -212,7 +212,10 @@ impl Movie {
         if self.frames.is_empty() {
             return;
         }
-        let active = playing && (ui.ctx.input.focused || self.external);
+        let active = playing
+            && ui.ctx.input.focused
+            && !ui.ctx.theme.reduce_motion
+            && ui.ctx.quality != Quality::Low;
         if active {
             let dt = (ui.ctx.time - self.start) * FPS;
             ui.ctx.request_repaint_after(Duration::from_secs_f64(
@@ -345,6 +348,17 @@ impl TempoBlock {
         }
     }
 }
+pub(crate) fn bar_tool_capacity(width: f32, compact: bool, pitch_reserve: f32) -> usize {
+    if compact {
+        return (((width - 300.).max(0.) / 34.).floor() as usize).clamp(MIN_BAR_TOOLS, 3);
+    }
+    let volume = (108. + (width - COMPACT_BAR) * 0.22).clamp(108., 162.);
+    let avail = width - 458. - 6. - volume - pitch_reserve;
+    (((avail - 10.).max(0.) / 34.).floor() as usize)
+        .saturating_sub(1)
+        .clamp(3, MAX_BAR_TOOLS)
+}
+
 impl Desk {
     pub fn progress(&mut self, ui: &mut Ui, a: Rect) {
         let duration = self.audio.duration_ms.max(1);
@@ -569,8 +583,12 @@ impl Desk {
         let Some(t) = self.audio.now_playing.clone() else {
             return self.cover(ui, a, &ImageSet::default(), round, Icon::Heart);
         };
-        if css::active().parts.get(css::Part::PlayerCover) == 1 && t.narration.is_none() {
-            return self.record(ui, a, &t);
+        if t.narration.is_none() {
+            match css::active().parts.get(css::Part::PlayerCover) {
+                1 => return self.record(ui, a, &t),
+                2 => return self.picture_disc(ui, a, &t),
+                _ => {}
+            }
         }
         let x = self.track_change(ui);
         let old = self.v.bar_old.clone().filter(|_| x < 0.5);
@@ -616,6 +634,39 @@ impl Desk {
         self.cover(ui, ring(0.6), &t.art, true, Icon::Music);
         ui.painter().fill(ring(0.09), Corner::Capsule, Color::hex(0x0b0b0c));
     }
+    /// A full-art picture disc, separate from the original black vinyl style.
+    fn picture_disc(&mut self, ui: &mut Ui, a: Rect, t: &Track) {
+        let id = Id::new("picture-disc");
+        let (mut angle, last): (f32, f64) = ui.ctx.get(id);
+        if self.audio.is_playing() && ui.ctx.input.focused && !ui.ctx.theme.reduce_motion && ui.ctx.quality != Quality::Low {
+            // 33 1/3 revolutions per minute.
+            let speed = std::f32::consts::TAU * (100. / 3.) / 60.;
+            angle = (angle + (ui.ctx.time - last).clamp(0., 0.1) as f32 * speed) % std::f32::consts::TAU;
+            ui.ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        let now = ui.ctx.time;
+        ui.ctx.set(id, (angle, now));
+        let (mid, r) = (a.center(), a.width().min(a.height()) * 0.5);
+        let ring = |k: f32| Rect::from_center_size(mid, Vec2::splat(r * 2. * k));
+        let art = self.v.ext_cover_image.as_ref()
+            .filter(|(uri, _)| uri == &t.uri)
+            .map(|(_, set)| set.clone()).unwrap_or_else(|| t.art.clone());
+        // The spindle hole is transparent through the artwork and grooves.
+        let old_mask = ui.mask;
+        ui.mask = ui.painter().add_mask(ring(0.075), Corner::Capsule, true, Default::default());
+        self.cover_rotated(ui, ring(1.), &art, Icon::Music, angle);
+        let mut p = ui.painter();
+        for k in [0.94, 0.85, 0.76, 0.67, 0.58, 0.49, 0.40, 0.31, 0.22] {
+            p.stroke(ring(k), Corner::Capsule, 0.65, Color::black(0.16));
+            p.stroke(ring(k - 0.021), Corner::Capsule, 0.45, Color::white(0.12));
+        }
+        p.stroke(ring(0.985), Corner::Capsule, 0.8, Color::white(0.24));
+        for turn in [0., std::f32::consts::PI] {
+            p.arc(mid, r * 0.96, r * 0.16, angle + turn, 0.55, Color::white(0.), Color::white(0.13));
+        }
+        p.stroke(ring(0.105), Corner::Capsule, 0.55, Color::black(0.4));
+        ui.mask = old_mask;
+    }
     /// Title over artists for the current track. Without one it offers Liked Songs.
     pub fn track_line(&mut self, ui: &mut Ui, a: Rect, size: f32) {
         self.track_line_with(ui, a, size, None, false)
@@ -643,7 +694,8 @@ impl Desk {
             text(ui, low, tr("Press play for Liked Songs"), size * 0.87, Weight::Regular, MUTED);
             return;
         };
-        let format_line = (t.narration.is_none()
+        let format_line = (!self.extra.hide_bar_meta
+            && t.narration.is_none()
             && self.audio.now_playing.as_ref().is_some_and(|n| n.uri == t.uri))
         .then(|| player_quality_line(self.audio.stream_format, &self.audio.format_label))
         .flatten();
@@ -665,7 +717,11 @@ impl Desk {
         const GAP: f32 = 8.;
         const HEART: f32 = 34.;
         let outer = a;
-        let block = if with_tempo { tempo.and_then(|t| TempoBlock::new(ui, t)) } else { None };
+        let block = if with_tempo && !self.extra.hide_bar_meta {
+            tempo.and_then(|t| TempoBlock::new(ui, t))
+        } else {
+            None
+        };
         let show_tempo = block.as_ref().filter(|b| tempo_fits(a.width(), b.width));
         let natural = |ui: &mut Ui, t: &Track| {
             let title = ui.ctx.measure(name(t), size, Weight::Semibold).x;
@@ -876,9 +932,17 @@ impl Desk {
         // own shape, and a narrow bar has no room.
         let round = self.extra.cover_shape == CoverShape::Circle;
         let square = self.extra.cover_shape == CoverShape::Square;
-        let filled = !round && !square && css::active().parts.get(css::Part::PlayerCover) != 1 && (!small || w >= WIDE_COVER);
+        let cover_style = css::active().parts.get(css::Part::PlayerCover);
+        let picture_disc = cover_style == 2 && !speaking && self.audio.now_playing.is_some();
+        let large_disc = picture_disc && (!small || w >= WIDE_COVER);
+        let filled = !round && !square && cover_style != 1 && !picture_disc && (!small || w >= WIDE_COVER);
         let (clip, mask) = (ui.clip, ui.mask);
-        let art = if filled {
+        let art = if large_disc {
+            let size = (a.height() - 8.).max(0.);
+            let art = sub(a, 4., 4., size, size);
+            self.now_cover(ui, art);
+            art
+        } else if filled {
             // The rim of the glass stays free.
             let inside = a.shrink(1.);
             let radius = if small { self.look.radius } else { a.height() * 0.5 };
@@ -894,12 +958,12 @@ impl Desk {
             art
         };
         // Where the text begins.
-        let x = if filled { a.height() + 14. } else { 74. };
+        let x = if filled { a.height() + 14. } else if large_disc { a.height() + 10. } else { 74. };
         let (r, h) = hit(ui, "expand", art, tr("Expand player"));
         if let Some(t) = self.audio.now_playing.clone().filter(library::can_drag_track) {
             self.maybe_start_song_drag(ui.ctx, r.id, || vec![t]);
         }
-        let cover_corner = if round {
+        let cover_corner = if round || picture_disc {
             Corner::Capsule
         } else {
             Corner::from(if filled { 0. } else { cover_radius(art.width()) })
@@ -918,11 +982,13 @@ impl Desk {
             self.track_line(ui, sub(a, x, 12., mid - x - 64., 48.), 14.5);
             self.steps(ui, vec2(a.left() + mid, a.top() + 34.));
             self.volume(ui, sub(a, w - volume - 10., 17., volume, 34.));
+            let shown = self.visible_bar_tools(w, true).len();
+            let buttons_w = (shown + 1) as f32 * 34. + 10.;
             if !speaking {
-                let left = if filled { x } else { 10. };
-                self.progress(ui, sub(a, left, 63., w - left - 154., 32.));
+                let left = if filled || large_disc { x } else { 10. };
+                self.progress(ui, sub(a, left, 63., (w - left - (buttons_w + 8.)).max(120.), 32.));
             }
-            self.bar_buttons(ui, a, 62.);
+            self.bar_buttons(ui, a, 62., shown, true);
             return;
         }
         let (mid, mid_w) = self.bar_center(ui, a, 21., 368.);
@@ -944,21 +1010,34 @@ impl Desk {
         }
     }
 
-    /// Keep a usable slider and the four buttons, shortening the timeline first.
+    /// Keep a usable slider and the customizable buttons, shortening the timeline first.
     pub fn bar_center(&mut self, ui: &mut Ui, a: Rect, y: f32, cap: f32) -> (f32, f32) {
         let w = a.width();
         let volume = (108. + (w - COMPACT_BAR) * 0.22).clamp(108., 162.);
-        let x = w - 152. - volume;
-        let show_pitch = w >= COMPACT_BAR + 40. && !self.extra.bar_tools.0.contains(&BarTool::Pitch);
+        let show_pitch = w >= COMPACT_BAR + 40. && !self.extra.bar_tools.contains(BarTool::Pitch);
         let pitch_reserve = if show_pitch { 38. } else { 0. };
+        let shown = self.visible_bar_tools(w, false).len();
+        let buttons_w = (shown + 1) as f32 * 34. + 10.;
+        let x = w - (buttons_w + 6.) - volume;
         if show_pitch {
             self.pitch_bar_button(ui, sub(a, x - 38., y, 34., 34.));
         }
         self.volume(ui, sub(a, x, y, volume, 34.));
-        self.bar_buttons(ui, a, y);
+        self.bar_buttons(ui, a, y, shown, false);
         let left_edge = x - pitch_reserve;
         let width = (w * 0.4).min(cap).min(left_edge - 246.).max(212.);
         ((w * 0.5).min(left_edge - 8. - width * 0.5), width)
+    }
+
+    fn visible_bar_tools(&self, width: f32, compact: bool) -> &[BarTool] {
+        let pitch_reserve = if !compact && width >= COMPACT_BAR + 40. && !self.extra.bar_tools.contains(BarTool::Pitch) {
+            38.
+        } else {
+            0.
+        };
+        let cap = bar_tool_capacity(width, compact, pitch_reserve);
+        let len = self.extra.bar_tools.0.len().min(cap);
+        &self.extra.bar_tools.0[..len]
     }
 
     pub fn pitch_popup_id() -> Id {
@@ -1056,9 +1135,11 @@ impl Desk {
         }
     }
 
-    fn bar_buttons(&mut self, ui: &mut Ui, a: Rect, y: f32) {
-        let x = a.width() - 146.;
-        for (slot, tool) in self.extra.bar_tools.0.into_iter().enumerate() {
+    fn bar_buttons(&mut self, ui: &mut Ui, a: Rect, y: f32, shown: usize, compact: bool) {
+        let buttons_w = (shown + 1) as f32 * 34. + 10.;
+        let x = a.width() - buttons_w;
+        for slot in 0..shown {
+            let Some(&tool) = self.extra.bar_tools.0.get(slot) else { break };
             let b = sub(a, x + slot as f32 * 34., y, 34., 34.);
             if tool == BarTool::Pitch {
                 self.v.pitch_anchor = b;
@@ -1101,7 +1182,47 @@ impl Desk {
                 ui.painter().fill(dot, Corner::Capsule, accent_color());
             }
         }
-        self.more_button(ui, sub(a, x + 102., y, 34., 34.))
+        let more_rect = sub(a, x + shown as f32 * 34., y, 34., 34.);
+        let drag_mode = ui.ctx.dragged::<BarTool>().and_then(|dragged| {
+            let in_bar = self.extra.bar_tools.contains(dragged);
+            let pitch_reserve = if !compact && a.width() >= COMPACT_BAR + 40. && !self.extra.bar_tools.contains(BarTool::Pitch) {
+                38.
+            } else {
+                0.
+            };
+            let cap = bar_tool_capacity(a.width(), compact, pitch_reserve);
+            if !in_bar && self.extra.bar_tools.0.len() < cap {
+                Some(true) // add
+            } else if in_bar && self.extra.bar_tools.0.len() > MIN_BAR_TOOLS {
+                Some(false) // remove
+            } else {
+                None
+            }
+        });
+        if let Some(is_add) = drag_mode {
+            self.v.more = more_rect;
+            let over = ui.ctx.drag_over::<BarTool>(more_rect);
+            let tint = if is_add { accent_color() } else { Color::hex(0xe05252) };
+            ui.painter().fill(more_rect, 10., tint.fade(if over { 0.5 } else { 0.22 }));
+            if over {
+                ui.painter().stroke(more_rect, 10., 1.5, tint.fade(0.9));
+            }
+            let glyph = if is_add { Icon::Plus } else { Icon::Minus };
+            ui.painter().icon(more_rect.center(), 18., glyph, WHITE);
+            if let Some(tool) = ui.ctx.take_drop::<BarTool>(more_rect) {
+                let changed = if is_add {
+                    self.extra.bar_tools.add(tool)
+                } else {
+                    self.extra.bar_tools.remove(tool)
+                };
+                if changed {
+                    ui.ctx.set_popup(Self::more_id(), false);
+                    self.save();
+                }
+            }
+        } else {
+            self.more_button(ui, more_rect);
+        }
     }
 
     fn steps(&mut self, ui: &mut Ui, mid: Vec2) {
@@ -1194,18 +1315,19 @@ impl Desk {
         // the whole row visible so drops cannot also activate a menu item.
         let anchor = self.v.more.translate(vec2(0., -42.));
         let interactive = ctx.popup_open(id);
+        let visible: Vec<BarTool> = self.visible_bar_tools(width, width < COMPACT_BAR).to_vec();
         rust_glass::widgets::popup::popup(ctx, id, anchor, 254., |ui| {
             ui.enabled &= interactive;
             if !expanded {
                 let hint = row(ui, 24.);
-                center(ui, hint, tr("Drag onto a player button"), 12., Weight::Medium, MUTED);
+                center(ui, hint, tr("Drag onto a button, or onto … to add/remove"), 12., Weight::Medium, MUTED);
             }
             use BarTool::*;
             for tool in [Shuffle, Repeat, Like, Song, Lyrics, Queue, Details, Friends, Devices, Output, Pitch, Canvas, Mini, Full] {
                 if width >= COMPACT_BAR && matches!(tool, Shuffle | Repeat | Like) {
                     continue;
                 }
-                if (!expanded && self.extra.bar_tools.0.contains(&tool)) || !self.tool_enabled(tool) {
+                if (!expanded && visible.contains(&tool)) || !self.tool_enabled(tool) {
                     continue;
                 }
                 let (glyph, label) = self.tool_label(tool);
@@ -1484,7 +1606,7 @@ impl Desk {
         }
         for (entry, r) in entries.iter().zip(responses.iter()) {
             let t = &entry.item.track;
-            if r.rect.intersects(&ui.clip) {
+            if r.rect.intersects(&ui.clip) && ui.ctx.input.secondary_clicked && ui.ctx.input.pointer.is_some_and(|p| r.rect.contains(p)) {
                 self.v
                     .right_targets
                     .push((r.rect, Menu::track(t.clone(), None)));
@@ -1841,5 +1963,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bar_tool_capacity_scales_with_width() {
+        assert_eq!(bar_tool_capacity(340., true, 0.), 1);
+        assert_eq!(bar_tool_capacity(500., true, 0.), 3);
+        assert_eq!(bar_tool_capacity(740., false, 0.), 3);
+        let cap_1000 = bar_tool_capacity(1000., false, 38.);
+        let cap_1280 = bar_tool_capacity(1280., false, 38.);
+        assert!(cap_1000 > 3 && cap_1000 <= MAX_BAR_TOOLS);
+        assert_eq!(cap_1280, MAX_BAR_TOOLS);
     }
 }

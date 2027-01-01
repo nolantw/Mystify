@@ -315,7 +315,7 @@ fn accept_loop(listener: TcpListener, state: Arc<ServerState>) {
         }
         let acquired = state
             .active_clients
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_CONCURRENT_CLIENTS).then_some(n + 1)
             })
             .is_ok();

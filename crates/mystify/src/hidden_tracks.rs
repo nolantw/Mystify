@@ -59,7 +59,7 @@ impl Desk {
         if !self.extra.hidden_tracks.hide(&self.jobs.user, playlist, &track.uri) {
             return;
         }
-        self.v.list_order = None;
+        self.v.invalidate_list_caches();
         self.v.selected_tracks.remove(&track.uri);
         self.extra.hidden_tracks.configure_player(&self.player, &self.jobs.user);
         self.save();
@@ -71,7 +71,7 @@ impl Desk {
         if self.v.rendering_old || !self.extra.hidden_tracks.restore(&self.jobs.user, playlist) {
             return;
         }
-        self.v.list_order = None;
+        self.v.invalidate_list_caches();
         self.extra.hidden_tracks.configure_player(&self.player, &self.jobs.user);
         self.save();
         ctx.toast(Some(Icon::Check), tr("Hidden songs restored"));

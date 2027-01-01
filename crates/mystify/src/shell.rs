@@ -375,16 +375,12 @@ impl Desk {
     /// Blurred artwork behind everything.
     fn backdrop(&mut self, ctx: &mut Context, g: ImageId) {
         let p = self.pages.get(&self.route).cloned();
-        let color = self
-            .audio
-            .now_playing
-            .as_ref()
-            .and_then(|t| t.color.or_else(|| self.art.color(&t.art)));
+        let song = self.audio.now_playing.as_ref();
+        // The cover of the song gets the same colors in the window as in the full player.
+        let stage = (song.is_some() || self.v.expanded) && !css::light();
+        let color = song.and_then(|t| t.color.or_else(|| self.art.color(&t.art)));
         let hint = p.as_deref().and_then(Page::color);
-        let wall = self
-            .audio
-            .now_playing
-            .as_ref()
+        let wall = song
             .map(|t| &t.art)
             .filter(|a| !a.sources.is_empty())
             .or_else(|| match p.as_deref() {
@@ -412,15 +408,16 @@ impl Desk {
             ctx,
             wall.filter(|_| !self.extra.plain),
             g,
-            if self.v.expanded {
-                self.v.dynamic_cover_color.map(Color::to_hex).unwrap_or(0x181818)
-            } else {
-                hint.or(color).unwrap_or(0x9a60ac)
+            match song {
+                _ if self.v.expanded => self.v.dynamic_cover_color.map(Color::to_hex).unwrap_or(0x181818),
+                // Page and catalog colors can be unrelated to the actual cover.
+                Some(t) if stage => stage_color(self.art.color(&t.art).or(t.color).unwrap_or(0x181818)).to_hex(),
+                _ => hint.or(color).unwrap_or(0x9a60ac),
             },
             self.look.light,
             motion,
             self.extra.moving_background_style,
-            self.v.expanded && !css::light(),
+            stage,
         );
     }
     fn in_lyrics_or_fullscreen(&self) -> bool {
@@ -1568,10 +1565,14 @@ impl Desk {
                 },
             );
         } else if r.clicked() {
-            if self.route != Route::Settings {
-                self.v.next_transition = Some(Transition::SlideX(1.0));
+            if self.extra.compact_header_menu {
+                self.popup(ui.ctx, menus::Menu::ProfileMenu);
+            } else {
+                if self.route != Route::Settings {
+                    self.v.next_transition = Some(Transition::SlideX(1.0));
+                }
+                self.go(Route::Settings)
             }
-            self.go(Route::Settings)
         }
     }
 }

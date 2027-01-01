@@ -12,17 +12,19 @@ use std::time::SystemTime;
 mod bridge;
 mod engine;
 mod pages;
+mod spicetify;
 mod ui;
 use pages::CustomPageDef;
 use ui::fields::Act;
 
 const README: &str = include_str!("README.md");
-const EXAMPLES: [(&str, &str); 5] = [
+const EXAMPLES: [(&str, &str); 6] = [
     ("skip-explicit.js", include_str!("examples/skip-explicit.js")),
     ("bookmarks.js", include_str!("examples/bookmarks.js")),
     ("cover-accent.js", include_str!("examples/cover-accent.js")),
     ("song-sections.js", include_str!("examples/song-sections.js")),
     ("animated-covers.js", include_str!("examples/animated-covers.js")),
+    ("cat-jam.js", include_str!("examples/cat-jam.js")),
 ];
 const LARGEST: u64 = 2 << 20;
 /// How many songs of the queue extensions see.
@@ -168,9 +170,12 @@ impl Meta {
                 "Mystify.playlists",
                 "Mystify.library",
                 "Mystify.catalog",
+                "Mystify.stats",
                 "Stopify.playlists",
                 "Stopify.library",
                 "Stopify.catalog",
+                "Stopify.stats",
+                "api.spotify.com/v1/",
             ]
             .iter()
             .any(|needle| code.contains(needle));
@@ -403,6 +408,9 @@ pub struct Extensions {
     expanded: HashSet<String>,
     lyrics_req_seq: u64,
     pending_lyrics: HashMap<u64, String>,
+    /// Spicetify importer panel visibility and cached scan results.
+    spicetify_open: bool,
+    spicetify_scan: Option<(Option<std::path::PathBuf>, Vec<spicetify::SpicetifyItem>)>,
 }
 impl Default for Extensions {
     fn default() -> Self {
@@ -425,6 +433,8 @@ impl Default for Extensions {
             expanded: HashSet::new(),
             lyrics_req_seq: 0,
             pending_lyrics: HashMap::new(),
+            spicetify_open: false,
+            spicetify_scan: None,
         }
     }
 }
@@ -450,6 +460,11 @@ impl Extensions {
     pub fn reload(&mut self, file: &str) {
         self.runs.retain(|r| r.file != file);
         self.scanned = None;
+    }
+    pub fn clear_spicetify_scan(&mut self) {
+        if !self.spicetify_open {
+            self.spicetify_scan = None;
+        }
     }
     pub fn reload_all(&mut self) {
         self.runs.clear();
@@ -1341,6 +1356,27 @@ impl Desk {
                 self.dispatch_api(run, id, false, ApiRequest::CatalogTempos { uris })
             }
             Call::Profile { id } => self.dispatch_api(run, id, false, ApiRequest::Profile),
+            Call::SpotifyGet { id, url } => {
+                self.dispatch_api(run, id, false, ApiRequest::SpotifyGet { url })
+            }
+            Call::Stats { id, days, limit } => {
+                let allowed = self
+                    .extensions
+                    .runs
+                    .iter()
+                    .find(|r| r.id == run)
+                    .is_some_and(|r| r.library || r.playlists);
+                if !allowed {
+                    self.extensions.reply(
+                        run,
+                        id,
+                        Err("This extension does not have library permission. Add \"// @permission library\" to its top, then turn it off and on again.".into()),
+                    );
+                } else {
+                    let data = self.v.listening.stats_json(days, limit.unwrap_or(10));
+                    self.extensions.reply(run, id, Ok(data));
+                }
+            }
             Call::Play => {
                 if !self.audio.is_playing() {
                     self.toggle()

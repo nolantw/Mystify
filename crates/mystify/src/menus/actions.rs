@@ -64,6 +64,19 @@ impl Desk {
             Do::Change(Change::Like(t, _)) => self.like(ctx, &t),
             Do::Change(c) => self.change(ctx, c),
             Do::Open(r) => self.go(r),
+            Do::ToggleFriends => self.flip(Pane::Friends),
+            Do::TogglePrivateSession => {
+                let next = !self.extra.private_session;
+                self.set_private_session(next);
+                ctx.toast(
+                    Some(Icon::Eye),
+                    if next {
+                        tr("Private session enabled")
+                    } else {
+                        tr("Private session disabled")
+                    },
+                );
+            }
             Do::Copy(u) => copy(ctx, &u),
             Do::CopyText { text, toast } => {
                 ctx.copy_text(text);

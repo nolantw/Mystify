@@ -216,6 +216,9 @@ impl Desk {
             self.player.equalizer().configure(self.extra.eq_config());
             self.save();
         }
+        if gen_changed {
+            self.v.seek = None;
+        }
         if uri_changed {
             let sign = if self.v.stage.requested < 0 { -1. } else { 1. };
             self.v.stage.requested = 0;
@@ -1032,6 +1035,7 @@ impl Desk {
                 a
             };
             self.artist_line(ui, ui.make_id("by"), a, &song, 14.);
+            self.lyrics_card(ui, &song);
             if let Some(Page::Artist(p)) = lead.and_then(|r| self.pages.get(&r).cloned()).as_deref() {
                 self.about(ui, p)
             }

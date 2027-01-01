@@ -514,10 +514,17 @@ impl Painter<'_> {
     /// Draws the part `uv` (0 to 1 on both axes) of an image into `rect`,
     /// multiplied by `tint`.
     pub fn image(&mut self, rect: Rect, corner: impl Into<Corner>, image: ImageId, uv: Rect, tint: Color) {
+        self.image_rotated(rect, corner, image, uv, tint, 0.0);
+    }
+
+    /// Rotate the sampled artwork clockwise about its UV centre without rotating the clip.
+    /// Intended for a circular destination, where the inscribed circle always remains filled.
+    pub fn image_rotated(&mut self, rect: Rect, corner: impl Into<Corner>, image: ImageId, uv: Rect, tint: Color, angle: f32) {
         let mut s = self.base(rect, tint);
         self.round(&mut s, rect, corner.into());
         s.uv = [uv.min.x, uv.min.y, uv.max.x, uv.max.y];
         s.kind = IMAGE;
+        s.pad = if angle.is_finite() { angle } else { 0.0 };
         self.push(s, image);
     }
 

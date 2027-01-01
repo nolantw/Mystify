@@ -671,18 +671,26 @@ impl Desk {
         });
     }
 
-    /// Drops non-essential cached pages when the window is minimized or hidden.
+    /// Drops non-essential cached pages and transient buffers when the window is minimized or hidden.
     pub fn trim_idle_pages(&mut self) {
         let active_lyrics = self.audio.now_playing.as_ref().map(|t| t.uri.as_str());
         let local_lyrics = self.local.now_playing.as_ref().map(|t| t.uri.as_str());
         self.pages.retain(|k, _| {
             *k == self.route
-                || matches!(k, Route::Profile | Route::Home(_) | Route::Library(_) | Route::Releases)
+                || matches!(k, Route::Profile | Route::Home(_) | Route::Library(_))
                 || matches!(k, Route::Lyrics(u) if active_lyrics == Some(u.as_str()) || local_lyrics == Some(u.as_str()))
                 || k.uri() == LIKED
         });
         self.pages.shrink_to_fit();
         self.v.online_library = None;
+        self.extensions.clear_spicetify_scan();
+        let sent = &self.mixer.sent;
+        let editor = &self.mixer.editor;
+        self.mixer.grids.retain(|u, _| {
+            sent.as_ref().is_some_and(|s| s.1.contains(u))
+                || editor.as_ref().is_some_and(|e| e.songs.iter().any(|t| t.uri == *u))
+        });
+        self.mixer.grids.shrink_to_fit();
     }
 
     fn remember_likes(&mut self, list: &PlaylistPage) {

@@ -70,6 +70,7 @@ impl Stack {
         translation_text: Option<&str>,
         reading: Option<&LineReading>,
         show: [bool; 2],
+        latin_ratio: f32,
         style: &TextStyle,
     ) -> Self {
         let size = style.size;
@@ -83,7 +84,7 @@ impl Stack {
             let (_, top, height) = main.caret(r.start);
             ruby.push((r.start, r.end, vec2((a + b - l.size.x) * 0.5, top + height * 0.5 - size * 0.46 - l.size.y), l))
         }
-        let below = TextStyle { size: (size * 0.52).max(12.), weight: Weight::Semibold, ..*style };
+        let below = TextStyle { size: (size * latin_ratio).max(11.), weight: Weight::Semibold, ..*style };
         let latin = reading.filter(|r| show[1] && !r.roman.is_empty()).map(|r| ui.layout_text(&r.roman, &below));
         // The last line has no kana below it that need room.
         let base = main.size.y.max(size) - if ruby.is_empty() { 0. } else { size * 0.24 };
@@ -500,7 +501,8 @@ impl Desk {
             self.save()
         }
     }
-    pub fn verse(&mut self, ui: &mut Ui, a: Rect, song: &Track, pos: u64, big: bool) {
+    /// The page with the lyrics of `song`, which starts to load if it is not there yet.
+    pub fn lyrics_of(&mut self, song: &Track) -> Option<Arc<Page>> {
         let key = Route::Lyrics(song.uri.clone());
         let is_local = local_files::is_local_uri(&song.uri);
         let has_lyrics_source =
@@ -516,7 +518,14 @@ impl Desk {
             }
             self.ensure(&key)
         }
-        let page = self.pages.get(&key).cloned();
+        self.pages.get(&key).cloned()
+    }
+    pub fn verse(&mut self, ui: &mut Ui, a: Rect, song: &Track, pos: u64, big: bool) {
+        let key = Route::Lyrics(song.uri.clone());
+        let is_local = local_files::is_local_uri(&song.uri);
+        let has_lyrics_source =
+            song.uri.starts_with("spotify:track:") || is_local;
+        let page = self.lyrics_of(song);
         let Some(Page::Lyrics(l)) = page.as_deref() else {
             if self.v.offline && !is_local {
                 state(
@@ -560,13 +569,19 @@ impl Desk {
         // Only these letters go with the width, so only they can be scaled along with it.
         let laid_for = if big { let id = ui.make_id("lyric-width"); laid_width(ui.ctx, id, width) } else { width };
         let fit = width / laid_for.max(1.);
+        let lyric_size = if big {
+            self.extra.effective_stage_lyric_size()
+        } else {
+            self.extra.lyric_size
+        };
+        let latin_ratio = self.extra.effective_latin_ratio();
         let size = if flat {
             (laid_for * 0.034).clamp(18., 48.)
         } else if big {
             (laid_for * 0.045).clamp(20., 64.)
         } else {
             20.
-        } * lyric_scale(self.extra.lyric_size);
+        } * lyric_scale(lyric_size);
         let centered = big && !flat;
         let wrap = laid_for * if big { 0.83 } else { 0.90 };
         let style = TextStyle::new(size).weight(Weight::Bold).wrap(wrap).align(if centered {
@@ -583,7 +598,7 @@ impl Desk {
             let offset = self.extra.effective_lyric_offset(&song.uri);
             let now = clock(ui, pos, playing).saturating_add_signed(offset);
             let source = (Arc::as_ptr(page.as_ref().unwrap()) as usize, found.as_ref().map_or(0, |r| Arc::as_ptr(r) as usize));
-            let id = ui.make_id(("metric", wrap.to_bits(), size.to_bits(), source, show, song.duration_ms));
+            let id = ui.make_id(("metric", wrap.to_bits(), size.to_bits(), latin_ratio.to_bits(), source, show, song.duration_ms));
             let pad = size * 0.78;
             let reading = |i: usize| found.as_ref().and_then(|r| r.get(i));
             let bg_style = TextStyle { size: (size * 0.68).max(13.), weight: Weight::Semibold, ..style };
@@ -597,7 +612,7 @@ impl Desk {
                         Some(i) => {
                             let lyric = &l.lines[i];
                             let row_style = if lyric.is_background { &bg_style } else { &style };
-                            let mut h = Stack::new(ui, &lyric.words, lyric.translation.as_deref(), reading(i), show, row_style).height;
+                            let mut h = Stack::new(ui, &lyric.words, lyric.translation.as_deref(), reading(i), show, latin_ratio, row_style).height;
                             if !lyric.is_background {
                                 if let Some(bg_text) = lyric.background_words.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                                     h += bg_gap + ui.layout_text(bg_text, &bg_style).size.y;
@@ -725,7 +740,7 @@ impl Desk {
                     }
                     let row_style = if standalone_bg { &bg_style } else { &style };
                     let Stack { main, base, ruby, latin, translation, height: lead_h } =
-                        Stack::new(ui, words, lyric.translation.as_deref(), reading(i), show, row_style);
+                        Stack::new(ui, words, lyric.translation.as_deref(), reading(i), show, latin_ratio, row_style);
                     let attached = if standalone_bg { None } else { attached_supporting_words(lyric) };
                     let bg_layout = attached.as_ref().map(|(bg_text, _, _)| ui.layout_text(bg_text, &bg_style));
                     let total_h = lead_h + bg_layout.as_ref().map_or(0., |bl| bg_gap + bl.size.y);

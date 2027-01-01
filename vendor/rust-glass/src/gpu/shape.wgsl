@@ -174,15 +174,24 @@ fn fs(in: VOut) -> @location(0) vec4f {
             let texels = abs(s.uv.zw - s.uv.xy) * vec2f(textureDimensions(image));
             let ratio = texels / max(half * 2.0, vec2f(1.0));
             let lod = max(log2(max(max(ratio.x, ratio.y), 0.001)), 0.0);
-            var t = textureSampleLevel(image, samp, in.t, 0.0);
+            var sample_uv = in.t;
+            if (abs(s.pad) > 0.00001) {
+                let uv_size = s.uv.zw - s.uv.xy;
+                let uv_center = (s.uv.xy + s.uv.zw) * 0.5;
+                let d = (in.t - uv_center) / max(uv_size, vec2f(0.00001));
+                let c = cos(s.pad);
+                let sn = sin(s.pad);
+                sample_uv = uv_center + vec2f(c*d.x + sn*d.y, -sn*d.x + c*d.y) * uv_size;
+            }
+            var t = textureSampleLevel(image, samp, sample_uv, 0.0);
             if (lod > 0.0) {
                 // The mipmap closest in size is a blurred one. Four samples of a finer one, spread
                 // over the pixel, keep more detail and flicker less while the image moves.
                 let fine = max(lod - 1.25, 0.0);
                 let q = (s.uv.zw - s.uv.xy) / max(half * 2.0, vec2f(1.0)) * 0.2 * min(lod, 1.0);
                 let r = vec2f(q.x, -q.y);
-                t = (textureSampleLevel(image, samp, in.t + q, fine) + textureSampleLevel(image, samp, in.t - q, fine)
-                    + textureSampleLevel(image, samp, in.t + r, fine) + textureSampleLevel(image, samp, in.t - r, fine)) * 0.25;
+                t = (textureSampleLevel(image, samp, sample_uv + q, fine) + textureSampleLevel(image, samp, sample_uv - q, fine)
+                    + textureSampleLevel(image, samp, sample_uv + r, fine) + textureSampleLevel(image, samp, sample_uv - r, fine)) * 0.25;
             }
             color = vec4f(t.rgb * s.color.rgb, t.a * s.color.a);
         } else {

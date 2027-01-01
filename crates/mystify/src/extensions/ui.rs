@@ -249,11 +249,12 @@ impl Desk {
         }
         ui.space(4.);
 
-        // Community sharing shortcut + Install from URL bar.
+        // Community sharing shortcut + Spicetify importer + Install from URL bar.
         let url_bar = row(ui, 36.);
         let comm_w = button_width(ui, tr("Browse community"), 12.5, 42., 148.);
+        let spice_w = button_width(ui, tr("Import from Spicetify"), 12.5, 42., 162.);
         let inst_w = button_width(ui, tr("Install"), 12.5, 36., 82.);
-        let input_w = (url_bar.width() - comm_w - inst_w - 16.).max(100.);
+        let input_w = (url_bar.width() - comm_w - spice_w - inst_w - 24.).max(100.);
         let ur = ui.in_rect("ext-install-url", sub(url_bar, 0., 1., input_w, 34.), |ui| {
             ui.add(
                 TextEdit::new(&mut self.v.ext_install_url)
@@ -275,6 +276,26 @@ impl Desk {
             let url = std::mem::take(&mut self.v.ext_install_url);
             self.jobs.install_from_url(url, false, None);
         }
+        let spice_x = url_bar.width() - comm_w - spice_w - 8.;
+        if pill(
+            ui,
+            "ext-import-spicetify",
+            sub(url_bar, spice_x, 1., spice_w, 34.),
+            tr("Import from Spicetify"),
+            Some(Icon::Folder),
+            self.extensions.spicetify_open,
+        ) {
+            self.extensions.spicetify_open ^= true;
+            if self.extensions.spicetify_open {
+                let dir = spicetify::spicetify_extensions_dir();
+                let items = dir
+                    .as_deref()
+                    .filter(|d| d.is_dir())
+                    .map(spicetify::scan_spicetify_folder)
+                    .unwrap_or_default();
+                self.extensions.spicetify_scan = Some((dir, items));
+            }
+        }
         if pill(
             ui,
             "ext-browse-community",
@@ -286,6 +307,10 @@ impl Desk {
             ui.ctx
                 .host_commands
                 .push(rust_glass::context::HostCommand::OpenUrl(DISCUSSIONS_URL.into()));
+        }
+
+        if self.extensions.spicetify_open {
+            self.spicetify_import_panel(ui);
         }
 
         // Registered Custom Native Pages from running extensions.
@@ -776,4 +801,257 @@ fn draw_status_badge(ui: &mut Ui, anchor: Vec2, item: &ExtSnapshot, align_right:
     ui.painter().fill(r, Corner::Capsule, bg);
     center(ui, r, label, 11., Weight::Semibold, fg);
     r.right()
+}
+
+impl Desk {
+    /// Inline Spicetify extension scanner and 1-click importer.
+    fn spicetify_import_panel(&mut self, ui: &mut Ui) {
+        let scan = self.extensions.spicetify_scan.clone();
+        let installed: HashSet<String> = self
+            .extensions
+            .list
+            .iter()
+            .filter(|f| !f.bundled)
+            .map(|f| f.file.clone())
+            .collect();
+        let mut import_one: Option<spicetify::SpicetifyItem> = None;
+        let mut import_all_compat = false;
+        let mut rescan = false;
+        let mut close_panel = false;
+
+        detail_card(ui, "spicetify-import-card", |ui| {
+            let head = row(ui, 32.);
+            let close_w = button_width(ui, tr("Close"), 12., 30., 68.);
+            let scan_w = button_width(ui, tr("Rescan"), 12., 34., 82.);
+            let compat_count = scan
+                .as_ref()
+                .map_or(0, |(_, items)| {
+                    items
+                        .iter()
+                        .filter(|it| {
+                            it.report.level == spicetify::CompatLevel::Compatible
+                                && !installed.contains(&it.file)
+                        })
+                        .count()
+                });
+            let batch_label = if compat_count > 0 {
+                format!("{} ({})", tr("Import compatible"), compat_count)
+            } else {
+                String::new()
+            };
+            let batch_w = if compat_count > 0 {
+                button_width(ui, &batch_label, 12., 38., 150.)
+            } else {
+                0.
+            };
+            let mut rx = head.width();
+            rx -= close_w;
+            if pill(
+                ui,
+                "spicetify-close",
+                sub(head, rx, 1., close_w, 30.),
+                tr("Close"),
+                None,
+                false,
+            ) {
+                close_panel = true;
+            }
+            rx -= scan_w + 6.;
+            if pill(
+                ui,
+                "spicetify-rescan",
+                sub(head, rx, 1., scan_w, 30.),
+                tr("Rescan"),
+                Some(Icon::Repeat),
+                false,
+            ) {
+                rescan = true;
+            }
+            if compat_count > 0 {
+                rx -= batch_w + 6.;
+                if pill(
+                    ui,
+                    "spicetify-import-all",
+                    sub(head, rx, 1., batch_w, 30.),
+                    &batch_label,
+                    Some(Icon::Download),
+                    true,
+                ) {
+                    import_all_compat = true;
+                }
+            }
+            text(
+                ui,
+                sub(head, 0., 0., (rx - 8.).max(120.), 30.),
+                tr("Import from Spicetify"),
+                15.5,
+                Weight::Bold,
+                WHITE,
+            );
+
+            match scan.as_ref() {
+                None => {
+                    para(ui, tr("Scanning Spicetify extensions folder…"));
+                }
+                Some((dir, items)) if items.is_empty() => {
+                    let path_note = dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "spicetify/Extensions".into());
+                    para(
+                        ui,
+                        &tf(
+                            "No Spicetify .js extensions were found in {path}. You can still add any .js file using Add extension… or drag-and-drop.",
+                            &[("path", &path_note)],
+                        ),
+                    );
+                }
+                Some((dir, items)) => {
+                    if let Some(p) = dir {
+                        let sub_r = row(ui, 18.);
+                        text(ui, sub_r, &p.display().to_string(), 11.5, Weight::Regular, MUTED);
+                    }
+                    para(
+                        ui,
+                        tr("Mystify runs compatible Spicetify JavaScript extensions natively without Chromium. Extensions that edit Spotify’s web DOM or React components cannot run here."),
+                    );
+                    for it in items {
+                        let is_installed = installed.contains(&it.file);
+                        let subtitle = if !it.report.reasons.is_empty() {
+                            it.report.reasons.join(" · ")
+                        } else {
+                            it.description.clone()
+                        };
+                        let row_h = if subtitle.is_empty() { 40. } else { 54. };
+                        let r = row(ui, row_h);
+                        ui.painter().fill(r, 10., tone(0.04));
+                        ui.painter().stroke(r, 10., 1., tone(0.08));
+
+                        let (badge_txt, badge_bg, badge_fg) = match it.report.level {
+                            spicetify::CompatLevel::Compatible => (
+                                tr("Compatible"),
+                                accent_color().fade(0.22),
+                                accent_color().lerp(text_color(), 0.45),
+                            ),
+                            spicetify::CompatLevel::Partial => (
+                                tr("Partial"),
+                                Color::hex(0xf59e0b).fade(0.22),
+                                Color::hex(0xfbbf24),
+                            ),
+                            spicetify::CompatLevel::WebDomOnly => (
+                                tr("Needs Web UI"),
+                                PINK.fade(0.22),
+                                PINK,
+                            ),
+                        };
+                        let act_label = if is_installed {
+                            tr("Imported")
+                        } else if it.report.level == spicetify::CompatLevel::WebDomOnly {
+                            tr("Import anyway")
+                        } else {
+                            tr("Import")
+                        };
+                        let act_w = button_width(ui, act_label, 12., 28., 84.);
+                        let badge_w = ui.ctx.measure(badge_txt, 11., Weight::Semibold).x + 18.;
+                        let btn_rect = sub(r, r.width() - act_w - 8., (row_h - 28.) * 0.5, act_w, 28.);
+                        let badge_rect = sub(
+                            r,
+                            btn_rect.left() - r.left() - badge_w - 8.,
+                            (row_h - 21.) * 0.5,
+                            badge_w,
+                            21.,
+                        );
+                        ui.painter().fill(badge_rect, Corner::Capsule, badge_bg);
+                        center(ui, badge_rect, badge_txt, 11., Weight::Semibold, badge_fg);
+
+                        if !is_installed
+                            && pill(
+                                ui,
+                                ("spicetify-import-one", &it.file),
+                                btn_rect,
+                                act_label,
+                                None,
+                                it.report.level == spicetify::CompatLevel::Compatible,
+                            )
+                        {
+                            import_one = Some(it.clone());
+                        } else if is_installed {
+                            ui.painter().fill(btn_rect, Corner::Capsule, tone(0.08));
+                            center(ui, btn_rect, act_label, 12., Weight::Medium, MUTED);
+                        }
+
+                        let text_w = (badge_rect.left() - r.left() - 20.).max(80.);
+                        let title_y = if subtitle.is_empty() { 10. } else { 7. };
+                        text(
+                            ui,
+                            sub(r, 12., title_y, text_w, 20.),
+                            &format!("{}  ({})", it.name, it.file),
+                            13.,
+                            Weight::Semibold,
+                            WHITE,
+                        );
+                        if !subtitle.is_empty() {
+                            text(
+                                ui,
+                                sub(r, 12., 28., text_w, 18.),
+                                &subtitle,
+                                11.5,
+                                Weight::Regular,
+                                MUTED,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        if close_panel {
+            self.extensions.spicetify_open = false;
+        } else if rescan {
+            let dir = spicetify::spicetify_extensions_dir();
+            let items = dir
+                .as_deref()
+                .filter(|d| d.is_dir())
+                .map(spicetify::scan_spicetify_folder)
+                .unwrap_or_default();
+            self.extensions.spicetify_scan = Some((dir, items));
+        } else if let Some(it) = import_one {
+            let target = folder();
+            match install(&it.path, &target) {
+                Ok(file) => {
+                    self.extensions.reload(&file);
+                    ui.ctx.toast(
+                        Some(Icon::Check),
+                        tf("Imported {name}. Enable it below to run.", &[("name", &it.name)]),
+                    );
+                }
+                Err(err) => {
+                    ui.ctx.toast(Some(Icon::Warning), err.to_string());
+                }
+            }
+        } else if import_all_compat {
+            if let Some((_, items)) = &self.extensions.spicetify_scan {
+                let target = folder();
+                let mut count = 0usize;
+                for it in items {
+                    if it.report.level == spicetify::CompatLevel::Compatible
+                        && !installed.contains(&it.file)
+                        && install(&it.path, &target).is_ok()
+                    {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    self.extensions.reload_all();
+                    ui.ctx.toast(
+                        Some(Icon::Check),
+                        tf(
+                            "Imported {count} compatible Spicetify extensions.",
+                            &[("count", &count.to_string())],
+                        ),
+                    );
+                }
+            }
+        }
+    }
 }

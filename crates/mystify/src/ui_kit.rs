@@ -226,25 +226,26 @@ pub fn fitted(ui: &mut Ui, s: &str, style: &TextStyle, w: f32) -> Option<std::rc
     if ui.layout_text(s, style).size.x <= w + 0.05 {
         return None;
     }
-    let id = Id::new(("fit", s, style.size.to_bits(), style.weight, w.to_bits()));
-    Some(ui
-        .ctx
-        .try_get::<std::rc::Rc<String>>(id)
-        .unwrap_or_else(|| {
-            let (mut low, mut high) = (0, s.chars().count());
-            while low < high {
-                let n = (low + high).div_ceil(2);
-                let t = format!("{}…", s.chars().take(n).collect::<String>());
-                if ui.layout_text(&t, style).size.x <= w.floor() {
-                    low = n
-                } else {
-                    high = n - 1
-                }
-            }
-            let t = std::rc::Rc::new(format!("{}…", s.chars().take(low).collect::<String>()));
-            ui.ctx.set(id, t.clone());
-            t
-        }))
+    let rev = ui.ctx.text.font_revision();
+    let id = Id::new(("fit", rev, s, style.size.to_bits(), style.weight, w.to_bits()));
+    if let Some(cached) = ui.ctx.try_get::<std::rc::Rc<String>>(id) {
+        if ui.layout_text(&cached, style).size.x <= w + 0.5 {
+            return Some(cached);
+        }
+    }
+    let (mut low, mut high) = (0, s.chars().count());
+    while low < high {
+        let n = (low + high).div_ceil(2);
+        let t = format!("{}…", s.chars().take(n).collect::<String>());
+        if ui.layout_text(&t, style).size.x <= w.floor() {
+            low = n
+        } else {
+            high = n - 1
+        }
+    }
+    let t = std::rc::Rc::new(format!("{}…", s.chars().take(low).collect::<String>()));
+    ui.ctx.set(id, t.clone());
+    Some(t)
 }
 fn draw_text(ui: &mut Ui, a: Rect, s: &str, size: f32, weight: Weight, c: Color, mid: bool) {
     if s.is_empty() || a.width() < 4. || !a.intersects(&ui.clip) {
@@ -259,11 +260,14 @@ fn draw_text(ui: &mut Ui, a: Rect, s: &str, size: f32, weight: Weight, c: Color,
     } else {
         a.left()
     };
+    let old_clip = ui.clip;
+    ui.clip = old_clip.intersect(rect(a.left(), old_clip.top(), a.width(), old_clip.height()));
     ui.painter().text(
         vec2(x.round(), (a.center().y - l.size.y * 0.5).round()),
         &l,
         c,
-    )
+    );
+    ui.clip = old_clip;
 }
 /// Draws clickable text that highlights and underlines on hover.
 pub fn link_text_ex(
@@ -1289,6 +1293,7 @@ pub struct Art {
     previous: Option<ImageId>,
     since: f64,
     drift: Drift,
+    has_old: bool,
 }
 fn url_hash(url: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
@@ -1421,6 +1426,9 @@ impl Art {
         *self = Self::default();
     }
     pub fn trim(&mut self, ctx: &mut Context) {
+        if self.bytes <= ART_BUDGET && self.images.len() <= 24 && !self.has_old {
+            return;
+        }
         loop {
             let full = self.bytes > ART_BUDGET || self.images.len() > MAX_ART_IMAGES;
             let len = self.images.len();
@@ -1444,6 +1452,9 @@ impl Art {
             if let Some(blur) = e.blur {
                 ctx.remove_image(blur);
             }
+        }
+        if self.has_old && !self.images.values().any(|e| e.old) {
+            self.has_old = false;
         }
     }
 
@@ -1721,13 +1732,19 @@ impl Desk {
     pub fn set_artwork(&mut self, ctx: &mut Context, quality: ArtworkQuality) {
         self.extra.artwork = quality;
         self.art.images.values_mut().for_each(|e| e.old = true);
+        self.art.has_old = true;
         self.art.trim(ctx);
         self.save();
         ctx.request_repaint()
     }
 
     pub fn cover(&mut self, ui: &mut Ui, a: Rect, art: &ImageSet, round: bool, fallback: Icon) {
-        self.cover_ex(ui, a, art, round, fallback, false, 1., 0.)
+        self.cover_ex(ui, a, art, round, fallback, false, 1., 0., 0.)
+    }
+
+    /// Full-bleed, circular artwork using the normal cover cache and GPU UV rotation.
+    pub fn cover_rotated(&mut self, ui: &mut Ui, a: Rect, art: &ImageSet, fallback: Icon, angle: f32) {
+        self.cover_ex(ui, a, art, true, fallback, false, 1., 0., angle)
     }
 
     /// Cover art drawn without UV cropping (used for flip/squash transitions)
@@ -1742,7 +1759,7 @@ impl Desk {
         alpha_mul: f32,
         shade: f32,
     ) {
-        self.cover_ex(ui, a, art, round, fallback, true, alpha_mul, shade)
+        self.cover_ex(ui, a, art, round, fallback, true, alpha_mul, shade, 0.)
     }
 
     pub fn preview_picture(&mut self, ui: &mut Ui, view: &ArtworkPreview, dest: Rect, t: f32) -> Rect {
@@ -1831,6 +1848,7 @@ impl Desk {
         full_uv: bool,
         alpha_mul: f32,
         shade: f32,
+        angle: f32,
     ) {
         if !ui.clip.intersects(&a) || a.width() < 0.5 || a.height() < 0.5 {
             return;
@@ -1879,12 +1897,13 @@ impl Desk {
                 let h = aspect / target;
                 (0., (1. - h) * 0.5, 1., h)
             };
-            p.image(
+            p.image_rotated(
                 a,
                 corner,
                 id,
                 rect(ux, uy, uw, uh),
                 WHITE.fade(alpha.min(1.)),
+                angle,
             )
         }
         if shade > 0.001 {
@@ -2178,6 +2197,7 @@ mod tests {
         assert_eq!((id, born), (art.images[&best].id, f64::NEG_INFINITY));
         // After a change to Low the old picture stays until the small one is there.
         art.images.values_mut().for_each(|e| e.old = true);
+        art.has_old = true;
         for _ in 0..3 {
             ctx.frame += 1;
             art.trim(&mut ctx);
@@ -2201,6 +2221,7 @@ mod tests {
             art.insert(&mut ctx, key.into(), Ok(pixels()));
         }
         art.images.values_mut().for_each(|e| e.old = true);
+        art.has_old = true;
         art.images.get_mut("scrolled away").unwrap().seen = 2;
         art.trim(&mut ctx);
         assert_eq!(art.images.keys().collect::<Vec<_>>(), ["visible"]);
@@ -2327,6 +2348,32 @@ mod tests {
             assert!(uv.left() >= 0. && uv.right() <= 1. && uv.top() >= 0. && uv.bottom() <= 1., "{uv:?}");
             assert!(uv.width() > 0.75 && uv.height() > 0.75, "fluid mode should crop gently: {uv:?}");
         }
+    }
+
+    #[test]
+    fn fitted_truncates_wide_cjk_title_and_invalidates_on_font_revision() {
+        let mut ctx = Context::new();
+        ctx.begin_frame(vec2(800., 600.), 1., 0.0, &[]);
+        let title = "白い肌に狂う愛と哀しみの輪舞 (Instrumental)";
+        let style = TextStyle::new(15.).weight(Weight::Semibold);
+        let max_w = 180.;
+        let layer = ctx.layer(Id::new("fit-test"), Order::Background);
+        let short = {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("fit-test"), rect(0., 0., 800., 600.));
+            fitted(&mut ui, title, &style, max_w)
+        };
+        let short = short.expect("long CJK title must be truncated");
+        assert!(short.ends_with('…'));
+        assert!(ctx.text.layout(&short, &style).size.x <= max_w + 0.5);
+        // Changing locale bumps font_revision so fitted recomputes cleanly.
+        let before = ctx.text.font_revision();
+        ctx.text.set_locale("ja-JP");
+        assert!(ctx.text.font_revision() > before);
+        let short2 = {
+            let mut ui = Ui::new(&mut ctx, layer, Id::new("fit-test"), rect(0., 0., 800., 600.));
+            fitted(&mut ui, title, &style, max_w).unwrap()
+        };
+        assert!(ctx.text.layout(&short2, &style).size.x <= max_w + 0.5);
     }
 }
 

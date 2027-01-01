@@ -1045,7 +1045,9 @@ impl Engine {
         }
         if let Some(ms) = self.pending_seek.take() {
             let target = ms.min(duration_ms);
-            let _ = player.seek_ms(target);
+            if target > 0 {
+                let _ = player.seek_ms(target);
+            }
             self.state.position_ms = target;
         }
         if let Some(track) = &self.state.now_playing {
@@ -1200,8 +1202,15 @@ impl Engine {
                     self.publish();
                     interrupted = true;
                 }
+                PlayerCommand::SeekMsGuarded { generation, ms } => {
+                    if generation == self.state.playback_generation && self.pending.is_none() {
+                        self.pending_seek = Some(ms);
+                    }
+                }
                 PlayerCommand::SeekMs(ms) => {
-                    self.pending_seek = Some(ms);
+                    if self.pending.is_none() {
+                        self.pending_seek = Some(ms);
+                    }
                 }
                 other => {
                     if self.apply_meta_command(other) {
@@ -1559,7 +1568,9 @@ impl Engine {
             PlayerCommand::TogglePause | PlayerCommand::SetPaused(_) => {
                 // Handled by the active/idle loops.
             }
-            PlayerCommand::SeekMs(_) | PlayerCommand::SetAbRepeat { .. } => {}
+            PlayerCommand::SeekMs(_)
+            | PlayerCommand::SeekMsGuarded { .. }
+            | PlayerCommand::SetAbRepeat { .. } => {}
             PlayerCommand::Transfer { label, uri, tracks, index, position_ms, paused } => {
                 if tracks.is_empty() {
                     return false;
@@ -1597,7 +1608,9 @@ impl Engine {
                 if let Some(played) = played {
                     self.queue.resume_after(played);
                 }
-                self.queue.up_next.clear();
+                if !self.queue.keep_queue {
+                    self.queue.up_next.clear();
+                }
                 self.autoplay = None;
                 self.autoplay_suppress = None;
                 self.smart_shuffle = None;
@@ -1712,7 +1725,9 @@ impl Engine {
                             }
                         }
                     }
-                    PlayerCommand::SeekMs(ms) => {
+                    PlayerCommand::SeekMsGuarded { generation, .. }
+                        if generation != self.state.playback_generation => {}
+                    PlayerCommand::SeekMs(ms) | PlayerCommand::SeekMsGuarded { ms, .. } => {
                         let target = self.state.ab_repeat.seek_target(ms.min(self.state.duration_ms).min(duration_ms));
                         if !self.sleep_at_end && self.sessions.once.is_none() && target == self.state.duration_ms
                             && target < duration_ms && self.state.ab_repeat == AbRepeat::Off {
@@ -1962,6 +1977,7 @@ impl Engine {
                             if let Some(t) = self.queue.next_track(true) {
                                 self.sync_queue_state();
                                 self.pending = Some(t);
+                                self.pending_seek = None;
                                 self.pending_auto = true;
                                 return;
                             }
@@ -1981,6 +1997,7 @@ impl Engine {
                 if let Some(t) = next {
                     self.sync_queue_state();
                     self.pending = Some(t);
+                    self.pending_seek = None;
                     self.pending_auto = true;
                 }
                 self.player = None;
@@ -2109,13 +2126,20 @@ impl Engine {
                         self.pending_auto = false;
                         continue;
                     }
-                    PlayerCommand::SeekMs(ms) if self.state.paused => {
+                    PlayerCommand::SeekMsGuarded { generation, .. }
+                        if generation != self.state.playback_generation =>
+                    {
+                        continue;
+                    }
+                    PlayerCommand::SeekMs(ms) | PlayerCommand::SeekMsGuarded { ms, .. }
+                        if self.state.paused =>
+                    {
                         self.state.position_ms = ms.min(self.state.duration_ms);
                         self.pending_seek = Some(self.state.position_ms);
                         self.publish();
                         continue;
                     }
-                    PlayerCommand::SeekMs(ms) => {
+                    PlayerCommand::SeekMs(ms) | PlayerCommand::SeekMsGuarded { ms, .. } => {
                         // If a track is loaded but currently idle (e.g. finished),
                         // restart it from the requested position.
                         if let Some(track) = self.state.now_playing.clone() {

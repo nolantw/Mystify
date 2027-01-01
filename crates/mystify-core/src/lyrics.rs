@@ -2008,6 +2008,60 @@ fn precision(l: &Lyrics) -> u8 {
     }
 }
 
+/// Preferred lyrics provider chosen by the listener. `Auto` keeps the default best-precision picker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LyricsProvider {
+    #[default]
+    Auto = 0,
+    Spotify = 1,
+    Lrclib = 2,
+    LrcRed = 3,
+    LyricsPlus = 4,
+}
+
+impl LyricsProvider {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Spotify,
+        Self::Lrclib,
+        Self::LrcRed,
+        Self::LyricsPlus,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Spotify => "Spotify",
+            Self::Lrclib => "LRCLIB",
+            Self::LrcRed => "lrc.red",
+            Self::LyricsPlus => "LyricsPlus",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Spotify,
+            2 => Self::Lrclib,
+            3 => Self::LrcRed,
+            4 => Self::LyricsPlus,
+            _ => Self::Auto,
+        }
+    }
+}
+
+static PREFERRED_PROVIDER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the preferred lyrics provider used by [`load_lyrics_with_track`].
+pub fn set_preferred_provider(provider: LyricsProvider) {
+    PREFERRED_PROVIDER.store(provider as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the currently selected lyrics provider preference.
+pub fn preferred_provider() -> LyricsProvider {
+    LyricsProvider::from_u8(PREFERRED_PROVIDER.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Loads the lyrics of a track (`spotify:track:<id>`) from whoever has them timed more closely
 /// while staying aligned with Spotify's official lyrics when available.
 pub async fn load_lyrics(api: &ApiClient, track_uri: &str) -> Result<Lyrics, SpotifyError> {
@@ -2020,6 +2074,56 @@ pub async fn load_lyrics_with_track(
     track_uri: &str,
     track_hint: Option<&crate::catalog::Track>,
 ) -> Result<Lyrics, SpotifyError> {
+    load_lyrics_with_provider(api, track_uri, track_hint, preferred_provider()).await
+}
+
+/// Resolves lyrics honoring an explicit [`LyricsProvider`] preference. When a specific community
+/// provider is chosen and has lyrics for the track, it is returned directly; otherwise Mystify
+/// falls back automatically so lyrics stay available.
+pub async fn load_lyrics_with_provider(
+    api: &ApiClient,
+    track_uri: &str,
+    track_hint: Option<&crate::catalog::Track>,
+    provider: LyricsProvider,
+) -> Result<Lyrics, SpotifyError> {
+    match provider {
+        LyricsProvider::Auto => {}
+        LyricsProvider::Spotify => return load_spotify(api, track_uri).await,
+        LyricsProvider::Lrclib | LyricsProvider::LrcRed | LyricsProvider::LyricsPlus => {
+            let meta = match track_hint {
+                Some(t) if !t.title.trim().is_empty() && !t.artist_names.trim().is_empty() => {
+                    Some(t.clone())
+                }
+                _ => crate::catalog::load_track(&crate::pathfinder::Pathfinder::new(api.clone()), track_uri)
+                    .await
+                    .ok(),
+            };
+            if let Some(t) = meta {
+                let artist = t.artists.first().map_or(&t.artist_names, |a| &a.name);
+                let match_artists = if !t.artist_names.trim().is_empty() {
+                    t.artist_names.as_str()
+                } else {
+                    artist
+                };
+                let album = t.album.as_ref().map_or("", |a| &a.name);
+                let direct = match provider {
+                    LyricsProvider::Lrclib => load_lrclib(api, &t.title, artist, match_artists, album, t.duration_ms)
+                        .await
+                        .map(|c| c.lyrics),
+                    LyricsProvider::LrcRed => load_binilyrics(api, &t.title, match_artists, t.duration_ms).await,
+                    LyricsProvider::LyricsPlus => {
+                        load_lyricsplus(api, &t.title, artist, match_artists, album, t.duration_ms)
+                            .await
+                            .map(|c| c.lyrics)
+                    }
+                    _ => None,
+                };
+                if let Some(lyrics) = direct.filter(|l| !l.lines.is_empty()) {
+                    return Ok(lyrics);
+                }
+            }
+        }
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let api_bg = api.clone();
     let uri_bg = track_uri.to_owned();

@@ -126,7 +126,7 @@ First value listed is the default. Most arrangement variables apply to the Mysti
 | `--panel-titles` | `off`, `on` | Displays panel labels along the top border of each panel |
 | `--lists` | `plain`, `lines`, `stripes` | Adds divider lines or alternating row shading in track tables |
 | `--title-case` | `normal`, `upper`, `lower` | Transforms casing of page and section headings |
-| `--player-cover` | `square`, `record` | Turns the player cover into a spinning vinyl record while playing |
+| `--player-cover` | `square`, `record`, `picture-disc` | Standard cover, black vinyl record, or spinning full-bleed circular artwork |
 | `--player-album` | `off`, `on` | Shows the album name under the artist in the player bar |
 | `--backdrop` | `none`, `cover`, `moving` | Shows the blurred playing cover behind panels (`moving` gently drifts while playing) |
 | `--page-tint` | `0%` – `100%` | Intensity of the cover color wash at the top of album/playlist/artist pages |

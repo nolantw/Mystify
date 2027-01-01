@@ -703,3 +703,26 @@ fn only_automatic_tracks_are_skipped_when_broken() {
     assert!(engine.skip_broken(false).is_none());
     assert_eq!(engine.skip_broken(true).unwrap().title, "b");
 }
+
+#[test]
+fn stale_guarded_seek_after_skip_does_not_offset_next_track() {
+    let (player, _) = play(0);
+    let first = until(&player, "first playing", |s| title(s) == "a" && s.playing);
+    let old_gen = first.playback_generation;
+
+    // Skip to track "b" and immediately send a stale seek for track "a".
+    player.next();
+    player.seek_ms_guarded(old_gen, 2_000);
+
+    let second = until(&player, "second playing", |s| title(s) == "b" && s.playing);
+    assert!(
+        second.position_ms < 500,
+        "stale seek bled into next track: position_ms={}",
+        second.position_ms
+    );
+
+    // A guarded seek matching the active generation still works normally.
+    player.seek_ms_guarded(second.playback_generation, 1_500);
+    let seeked = until(&player, "second seeked", |s| title(s) == "b" && s.position_ms >= 1_500);
+    assert!(seeked.position_ms >= 1_500);
+}

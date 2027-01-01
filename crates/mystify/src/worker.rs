@@ -780,6 +780,30 @@ impl Jobs {
         });
     }
 
+    /// The file of a cover, for the cards outside the window.
+    #[cfg(target_os = "macos")]
+    pub async fn cover_file(&self, url: String) -> Option<Vec<u8>> {
+        let key = url.clone();
+        if let Some(bytes) = tokio::task::spawn_blocking(move || Self::disk_art(&key)).await.ok()? {
+            return Some(bytes);
+        }
+        #[cfg(feature = "lab")]
+        if let Some(bytes) = lab::fixture::image(&url) {
+            return Some(bytes);
+        }
+        if !url.starts_with("https://") {
+            return None;
+        }
+        let _slot = self.limit.acquire().await.ok()?;
+        let bytes = tokio::time::timeout(Duration::from_secs(14), self.api.get_public_bytes(&url, &[("User-Agent", "Spotify/1.3.14.3042")])).await.ok()?.ok()?;
+        let _ = tokio::task::spawn_blocking({
+            let bytes = bytes.clone();
+            move || cover_cache::store(&url, &bytes)
+        })
+        .await;
+        Some(bytes)
+    }
+
     /// `full` keeps up to 1920 pixels instead of [`COVER_PX`].
     pub fn image(&self, url: String, avatar: bool, full: bool) {
         let j = self.clone();
@@ -1527,7 +1551,27 @@ impl Jobs {
         let j = self.clone();
         tokio::spawn(async move {
             let pf = Pathfinder::new(j.api.clone());
-            let result = canvas::load_canvas(&pf, &u).await.map_err(|_| ());
+            let result = match canvas::load_canvas_with_fallback(&pf, &j.api, &u).await {
+                Ok(Some(info)) => {
+                    crate::crash::record(
+                        "canvas",
+                        format!(
+                            "meta ok uri={u} kind={} has_url={}",
+                            if info.kind.is_empty() { "unknown" } else { &info.kind },
+                            info.url.is_some()
+                        ),
+                    );
+                    Ok(Some(info))
+                }
+                Ok(None) => {
+                    crate::crash::record("canvas", format!("meta none uri={u}"));
+                    Ok(None)
+                }
+                Err(err) => {
+                    crate::crash::record_error("canvas", format!("meta failed uri={u}: {err}"));
+                    Err(())
+                }
+            };
             j.send(Event::Canvas(u, token, result));
         })
     }
@@ -1539,17 +1583,53 @@ impl Jobs {
     ) -> tokio::task::JoinHandle<()> {
         let j = self.clone();
         tokio::spawn(async move {
-            let frames = async {
-                let bytes = canvas::download_canvas(&j.api, &info).await.ok()?;
-                if bytes.len() > 24 * 1024 * 1024 {
-                    return None;
+            let kind = if info.kind.is_empty() {
+                "unknown".to_string()
+            } else {
+                info.kind.clone()
+            };
+            let frames = match canvas::download_canvas(&j.api, &info).await {
+                Ok(bytes) if bytes.len() > 24 * 1024 * 1024 => {
+                    crate::crash::record_error(
+                        "canvas",
+                        format!("download too large uri={u} bytes={}", bytes.len()),
+                    );
+                    Vec::new()
                 }
-                tokio::task::spawn_blocking(move || decode_canvas(bytes))
-                    .await
-                    .ok()?
-            }
-            .await
-            .unwrap_or_default();
+                Ok(bytes) => {
+                    let byte_len = bytes.len();
+                    match tokio::task::spawn_blocking(move || decode_canvas(bytes)).await {
+                        Ok(Some(frames)) if !frames.is_empty() => {
+                            crate::crash::record(
+                                "canvas",
+                                format!(
+                                    "decoded uri={u} kind={kind} bytes={byte_len} frames={}",
+                                    frames.len()
+                                ),
+                            );
+                            frames
+                        }
+                        Ok(_) => {
+                            crate::crash::record_error(
+                                "canvas",
+                                format!("decode failed uri={u} kind={kind} bytes={byte_len}"),
+                            );
+                            Vec::new()
+                        }
+                        Err(err) => {
+                            crate::crash::record_error(
+                                "canvas",
+                                format!("decode task panicked uri={u}: {err}"),
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+                Err(err) => {
+                    crate::crash::record_error("canvas", format!("download failed uri={u}: {err}"));
+                    Vec::new()
+                }
+            };
             j.send(Event::Movie(u, token, (VW, VH), frames));
         })
     }

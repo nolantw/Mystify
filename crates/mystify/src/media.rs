@@ -300,15 +300,22 @@ mod linux {
         }
         fn seek(&self, offset: i64) {
             let a = self.player.snapshot();
+            if a.audio_loading {
+                return;
+            }
             let current = a.position_ms as i64;
             let maximum = a.duration_ms as i64;
             let target = current
                 .saturating_add(offset / 1000)
                 .clamp(0, maximum.max(0));
-            self.player.seek_ms(target as u64);
+            self.player.seek_ms_guarded(a.playback_generation, target as u64);
             self.lock_state().pending_seek = Some(target.saturating_mul(1000));
         }
         fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
+            let a = self.player.snapshot();
+            if a.audio_loading {
+                return;
+            }
             let duration_ms = {
                 let state = self.lock_state();
                 if state.track_id != track_id.as_str() {
@@ -318,7 +325,7 @@ mod linux {
             };
             let maximum = duration_ms.saturating_mul(1000) as i64;
             let target = position.clamp(0, maximum.max(0));
-            self.player.seek_ms((target / 1000) as u64);
+            self.player.seek_ms_guarded(a.playback_generation, (target / 1000) as u64);
             self.lock_state().pending_seek = Some(target);
         }
     }
@@ -986,9 +993,12 @@ mod macos {
                     else {
                         return Status::CommandFailed;
                     };
-                    let duration = p.snapshot().duration_ms;
+                    let a = p.snapshot();
+                    if a.audio_loading {
+                        return Status::Success;
+                    }
                     let target = (unsafe { event.positionTime() }.max(0.0) * 1000.0).round();
-                    p.seek_ms(target.min(duration as f64) as u64);
+                    p.seek_ms_guarded(a.playback_generation, target.min(a.duration_ms as f64) as u64);
                     Status::Success
                 },
             );
@@ -1377,10 +1387,14 @@ impl Media {
             .PlaybackPositionChangeRequested(&TypedEventHandler::<Controls, Seek>::new(
                 move |_, args| {
                     if let Some(e) = args.as_ref() {
-                        p.seek_ms(
-                            (e.RequestedPlaybackPosition()?.Duration.max(0) as u64 / 10000)
-                                .min(p.snapshot().duration_ms),
-                        )
+                        let snap = p.snapshot();
+                        if !snap.audio_loading {
+                            p.seek_ms_guarded(
+                                snap.playback_generation,
+                                (e.RequestedPlaybackPosition()?.Duration.max(0) as u64 / 10000)
+                                    .min(snap.duration_ms),
+                            )
+                        }
                     }
                     Ok(())
                 },

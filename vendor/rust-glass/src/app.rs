@@ -527,6 +527,8 @@ struct Host<A: App> {
     was_idle: bool,
     /// When the window first became minimized (debounces brief minimize/restore cycles).
     idle_since: Option<Instant>,
+    /// Whether the OS reported the window as fully occluded (covered by other windows).
+    occluded: bool,
     /// Digits typed while holding Alt on Windows (e.g. Alt+164 -> `ñ`).
     alt_code: String,
     /// When the app asked for a frame with `request_repaint_after`.
@@ -571,6 +573,7 @@ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
         error: None,
         was_idle: false,
         idle_since: None,
+        occluded: false,
         alt_code: String::new(),
         wake_at: None,
         peaks: Peaks::default(),
@@ -1363,7 +1366,9 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             WindowEvent::Ime(Ime::Preedit(t, c)) => self.events.push(Event::Preedit(t, c)),
             WindowEvent::Ime(Ime::Disabled) => self.events.push(Event::Preedit(String::new(), None)),
             WindowEvent::Focused(f) => {
-                if !f {
+                if f {
+                    self.occluded = false;
+                } else {
                     self.alt_code.clear();
                     if let Some(live) = &mut self.live {
                         live.cursor_hidden = false;
@@ -1374,6 +1379,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
             }
             WindowEvent::DroppedFile(p) => self.app.file_dropped(&mut self.ctx, &p),
             WindowEvent::Resized(new_size) => {
+                self.occluded = false;
                 if let Some(live) = &mut self.live
                     && live.pending_monitor.is_none()
                     && !live.window.is_maximized()
@@ -1446,7 +1452,11 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
                     }
                 }
             }
-            WindowEvent::Occluded(false) | WindowEvent::ThemeChanged(_) => {}
+            WindowEvent::Occluded(occ) => {
+                self.occluded = occ;
+                dirty = !occ;
+            }
+            WindowEvent::ThemeChanged(_) => {}
             _ => dirty = false,
         }
         self.redraw |= dirty;
@@ -1466,7 +1476,7 @@ impl<A: App> ApplicationHandler<HostEvent> for Host<A> {
         }
         let now = Instant::now();
         let hidden = match &self.live {
-            Some(l) => l.window.is_minimized() == Some(true) || l.window.is_visible() == Some(false),
+            Some(l) => l.window.is_minimized() == Some(true) || l.window.is_visible() == Some(false) || self.occluded,
             None => self.parked.is_some(),
         };
         if hidden {
