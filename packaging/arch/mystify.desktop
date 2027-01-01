@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Mystify
+Comment=Play Spotify and local music
+Exec=mystify
+Icon=mystify
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true
