@@ -1,0 +1,64 @@
+name: Build Arch Linux package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arch-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git rust pkgconf alsa-lib libpulse openssl dbus \
+            libxkbcommon libxkbcommon-x11 wayland libx11 libxcb \
+            vulkan-icd-loader vulkan-intel fontconfig ca-certificates \
+            hicolor-icon-theme desktop-file-utils
+      - name: Checkout source
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build native package as an unprivileged user
+        run: |
+          useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_LTO=thin makepkg --noconfirm
+      - name: Verify package
+        run: |
+          shopt -s nullglob
+          packages=(mystify-*.pkg.tar.zst)
+          test "${#packages[@]}" -eq 1
+          pacman -Qip "${packages[0]}"
+          pacman -Qlp "${packages[0]}"
+          tmp="$(mktemp -d)"
+          bsdtar -xf "${packages[0]}" -C "$tmp"
+          test -x "$tmp/usr/bin/mystify"
+          desktop-file-validate "$tmp/usr/share/applications/mystify.desktop"
+          ldd "$tmp/usr/bin/mystify" | tee "$tmp/ldd.txt"
+          if grep -q 'not found' "$tmp/ldd.txt"; then exit 1; fi
+          sha256sum "${packages[0]}" > SHA256SUMS
+      - name: Upload native package
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mystify-arch-x86_64
+          path: |
+            mystify-*.pkg.tar.zst
+            SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
